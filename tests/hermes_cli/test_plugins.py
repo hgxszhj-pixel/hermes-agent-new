@@ -582,6 +582,7 @@ class TestPluginCommands:
     def test_register_command_records_handler_and_commanddef(self):
         manifest = PluginManifest(name="cmd_plugin")
         manager = PluginManager()
+        plugins_module._plugin_manager = manager
         ctx = PluginContext(manifest, manager)
 
         def handler(args: str) -> str:

@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 from hermes_constants import get_hermes_home
-from hermes_cli.commands import CommandDef, register_plugin_command
+from hermes_cli.commands import COMMAND_REGISTRY, CommandDef, rebuild_lookups
 from utils import env_var_enabled
 
 try:
@@ -263,19 +263,31 @@ class PluginContext:
         for alias in normalized_aliases:
             self._manager._plugin_commands[alias] = handler
 
-        register_plugin_command(
-            CommandDef(
-                name=command_name,
-                description=description or f"Plugin command: {command_name}",
-                category=category,
-                aliases=normalized_aliases,
-                args_hint=args_hint,
-                subcommands=normalized_subcommands,
-                cli_only=cli_only,
-                gateway_only=gateway_only,
-                gateway_config_gate=gateway_config_gate,
+        existing = next((cmd for cmd in COMMAND_REGISTRY if cmd.name == command_name), None)
+        if existing is None:
+            COMMAND_REGISTRY.append(
+                CommandDef(
+                    name=command_name,
+                    description=description or f"Plugin command: {command_name}",
+                    category=category,
+                    aliases=normalized_aliases,
+                    args_hint=args_hint,
+                    subcommands=normalized_subcommands,
+                    cli_only=cli_only,
+                    gateway_only=gateway_only,
+                    gateway_config_gate=gateway_config_gate,
+                )
             )
-        )
+        else:
+            existing.description = description or f"Plugin command: {command_name}"
+            existing.category = category
+            existing.aliases = normalized_aliases
+            existing.args_hint = args_hint
+            existing.subcommands = normalized_subcommands
+            existing.cli_only = cli_only
+            existing.gateway_only = gateway_only
+            existing.gateway_config_gate = gateway_config_gate
+        rebuild_lookups()
         logger.debug("Plugin %s registered command: %s", self.manifest.name, command_name)
 
 
