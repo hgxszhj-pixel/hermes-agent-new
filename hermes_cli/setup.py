@@ -2080,7 +2080,7 @@ def _setup_webhooks():
     print_info("   Open config in your editor:  hermes config edit")
 
 
-def _setup_zulip(config: dict):
+def _setup_zulip():
     """Configure Zulip bot integration."""
     print_info("Create a bot at your Zulip organization settings → Bots → Add a new bot")
     site_url = prompt("Zulip site URL (e.g., https://zulip.example.com)")
