@@ -777,6 +777,27 @@ class ZulipAdapter(BasePlatformAdapter):
         content = f"{caption}\n{link}" if caption else link
         return await self.send(chat_id, content=content, reply_to=reply_to)
 
+    async def send_voice(
+        self,
+        chat_id: str,
+        audio_path: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        **kwargs,
+    ):
+        """Send an audio file as a downloadable attachment.
+
+        Zulip has no native voice message bubbles, so we upload the audio
+        file and send it as a link (same as other file types).
+        """
+        return await self.send_document(
+            chat_id=chat_id,
+            file_path=audio_path,
+            caption=caption,
+            file_name=kwargs.get("file_name"),
+            reply_to=reply_to,
+        )
+
     # ------------------------------------------------------------------
     # Internal: sending
     # ------------------------------------------------------------------

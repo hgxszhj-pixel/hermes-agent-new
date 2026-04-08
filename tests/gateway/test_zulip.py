@@ -3544,3 +3544,53 @@ class TestZulipSendVideo:
 
         assert result.success is False
         assert "upload" in result.error.lower() or "failed" in result.error.lower()
+
+    @pytest.mark.asyncio
+    async def test_send_voice_uploads_audio_as_file(self, tmp_path):
+        """Audio files (voice) should be uploaded and sent as downloadable attachments."""
+        adapter = _make_adapter()
+        adapter._client = MagicMock()
+        adapter._client.upload_file.return_value = {
+            "result": "success",
+            "uri": "/user_uploads/1/audio/voice.ogg",
+        }
+        adapter._client.send_message.return_value = {
+            "result": "success",
+            "id": 9001,
+        }
+
+        audio_path = tmp_path / "voice.ogg"
+        audio_path.write_bytes(b"\x4f\x67\x67\x53")  # OggS header
+
+        result = await adapter.send_voice(
+            "42:general",
+            str(audio_path),
+            caption="Voice message",
+        )
+
+        assert result.success is True
+        call_args = adapter._client.send_message.call_args
+        content = call_args[0][0]["content"]
+        assert "[voice.ogg]" in content
+        assert "/user_uploads/1/audio/voice.ogg" in content
+        assert "Voice message" in content
+
+    @pytest.mark.asyncio
+    async def test_send_voice_missing_file(self):
+        """Missing audio file should send a file-not-found text message."""
+        adapter = _make_adapter()
+        adapter._client = MagicMock()
+        adapter._client.send_message.return_value = {
+            "result": "success",
+            "id": 9002,
+        }
+
+        result = await adapter.send_voice(
+            "dm:alice@example.com",
+            "/tmp/nonexistent.ogg",
+        )
+
+        assert result.success is True
+        call_args = adapter._client.send_message.call_args
+        content = call_args[0][0]["content"]
+        assert "nonexistent.ogg" in content
