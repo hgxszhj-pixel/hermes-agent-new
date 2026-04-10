@@ -113,7 +113,7 @@ def test_check_tts_requirements_prefers_configured_piper_over_edge(monkeypatch):
     assert tts_tool.check_tts_requirements() is False
 
 
-def test_generate_piper_uses_json_input_when_speaker_is_set(tmp_path, monkeypatch):
+def test_generate_piper_uses_native_cli_speaker_flag(tmp_path, monkeypatch):
     wav_path = tmp_path / "sample.wav"
     captured = {}
 
@@ -144,8 +144,9 @@ def test_generate_piper_uses_json_input_when_speaker_is_set(tmp_path, monkeypatc
     )
 
     assert result == str(wav_path)
-    assert "--json-input" in captured["cmd"]
-    assert "\"speaker\": \"2\"" in captured["input"]
+    assert "--speaker" in captured["cmd"]
+    assert "2" in captured["cmd"]
+    assert captured["input"] == "hello\n"
 
 
 def test_text_to_speech_tool_uses_piper_and_converts_for_telegram(tmp_path, monkeypatch):

@@ -688,15 +688,13 @@ def _build_piper_command(
     speaker: str,
 ) -> tuple[list[str], str]:
     """Build the Piper subprocess command and stdin payload."""
+    payload = text if text.endswith("\n") else text + "\n"
+    cmd = [binary, "--model", str(model_path), "--output_file", wav_path]
     if speaker:
-        payload = {"text": text, "speaker": speaker, "output_file": wav_path}
-        cmd = [binary, "--model", str(model_path), "--json-input", "--quiet"]
-    else:
-        payload = text
-        cmd = [binary, "--model", str(model_path), "--output_file", wav_path]
+        cmd.extend(["--speaker", speaker])
     if config_path:
         cmd.extend(["--config", str(config_path)])
-    return cmd, payload if isinstance(payload, str) else json.dumps(payload) + "\n"
+    return cmd, payload
 
 
 def _generate_piper(text: str, output_path: str, tts_config: Dict[str, Any]) -> str:

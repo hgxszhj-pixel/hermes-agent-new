@@ -541,3 +541,39 @@ def test_setup_tts_can_install_missing_piper_into_active_environment(tmp_path, m
     assert install_state["installed"] is True
     assert reloaded["tts"]["provider"] == "piper"
     assert reloaded["tts"]["piper"]["model"] == "pl_PL-gosia-medium"
+
+
+def test_setup_tts_accepts_custom_piper_model_id(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    config = load_config()
+
+    def fake_prompt_choice(question, choices, default=0):
+        if question == "Select TTS provider:":
+            return choices.index("Piper (local/offline, local models, no API key)")
+        if question == "How should Hermes use Piper models?":
+            return 0
+        if question == "Select Piper language:":
+            return choices.index("English (US)")
+        if question == "Select Piper voice for English (US):":
+            return choices.index("Other / enter model id")
+        raise AssertionError(f"Unexpected prompt_choice call: {question}")
+
+    def fake_prompt(question, default=None, password=False):
+        if question == "Piper binary path":
+            return "piper"
+        if question == "Piper model id":
+            return "en_US-amy-medium"
+        raise AssertionError(f"Unexpected prompt call: {question}")
+
+    monkeypatch.setattr("hermes_cli.setup.prompt_choice", fake_prompt_choice)
+    monkeypatch.setattr("hermes_cli.setup.prompt", fake_prompt)
+    monkeypatch.setattr("hermes_cli.setup.prompt_yes_no", lambda question, default=True: False)
+    monkeypatch.setattr("tools.tts_tool._resolve_piper_binary", lambda cfg: "/usr/local/bin/piper")
+    monkeypatch.setattr("hermes_cli.setup._check_piper_status", lambda cfg: (True, None))
+
+    setup_tts(config)
+    save_config(config)
+
+    reloaded = load_config()
+    assert reloaded["tts"]["provider"] == "piper"
+    assert reloaded["tts"]["piper"]["model"] == "en_US-amy-medium"

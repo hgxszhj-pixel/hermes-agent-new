@@ -960,15 +960,10 @@ def _install_neutts_deps() -> bool:
 
 _PIPER_LANGUAGE_PRESETS = [
     (
-        "Polish",
-        [
-            ("Gosia (medium, ~63MB)", "pl_PL-gosia-medium"),
-        ],
-    ),
-    (
         "English (US)",
         [
             ("Lessac (medium, ~63MB)", "en_US-lessac-medium"),
+            ("Other / enter model id", "__custom_model__"),
         ],
     ),
     (
@@ -978,27 +973,38 @@ _PIPER_LANGUAGE_PRESETS = [
         ],
     ),
     (
+        "Polish",
+        [
+            ("Gosia (medium, ~63MB)", "pl_PL-gosia-medium"),
+            ("Other / enter model id", "__custom_model__"),
+        ],
+    ),
+    (
         "German",
         [
             ("Thorsten (medium, ~63MB)", "de_DE-thorsten-medium"),
+            ("Other / enter model id", "__custom_model__"),
         ],
     ),
     (
         "French",
         [
             ("Siwis (medium, ~63MB)", "fr_FR-siwis-medium"),
+            ("Other / enter model id", "__custom_model__"),
         ],
     ),
     (
         "Spanish",
         [
             ("Carlos (x_low, ~28MB)", "es_ES-carlfm-x_low"),
+            ("Other / enter model id", "__custom_model__"),
         ],
     ),
     (
         "Italian",
         [
             ("Riccardo (x_low, ~28MB)", "it_IT-riccardo-x_low"),
+            ("Other / enter model id", "__custom_model__"),
         ],
     ),
 ]
@@ -1143,7 +1149,13 @@ def _configure_piper_settings(config: dict) -> bool:
             [label for label, _model in voice_presets],
             default_voice_idx if language_idx == default_language_idx else 0,
         )
-        piper_cfg["model"] = voice_presets[voice_idx][1]
+        selected_model = voice_presets[voice_idx][1]
+        if selected_model == "__custom_model__":
+            selected_model = prompt(
+                "Piper model id",
+                str(piper_cfg.get("model") or ""),
+            ).strip()
+        piper_cfg["model"] = selected_model
         piper_cfg["model_path"] = ""
         piper_cfg["config_path"] = ""
         if prompt_yes_no("Download this Piper voice now?", True):
