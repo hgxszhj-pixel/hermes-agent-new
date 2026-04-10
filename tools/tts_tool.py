@@ -546,7 +546,7 @@ def _resolve_piper_binary(piper_config: Dict[str, Any]) -> str:
     if resolved:
         return resolved
 
-    interpreter_sibling = Path(sys.executable).resolve().parent / raw_binary
+    interpreter_sibling = Path(sys.executable).parent / raw_binary
     if interpreter_sibling.is_file():
         return str(interpreter_sibling)
 

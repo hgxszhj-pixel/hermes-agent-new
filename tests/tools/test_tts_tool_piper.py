@@ -18,6 +18,24 @@ def test_resolve_piper_binary_falls_back_to_active_venv(monkeypatch, tmp_path):
     assert tts_tool._resolve_piper_binary({"binary_path": "piper"}) == str(piper_path)
 
 
+def test_resolve_piper_binary_uses_venv_symlink_parent_without_resolving(monkeypatch, tmp_path):
+    base_python = tmp_path / "uv" / "python3.11"
+    base_python.parent.mkdir(parents=True)
+    base_python.write_text("")
+
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    python_link = venv_bin / "python"
+    python_link.symlink_to(base_python)
+    piper_path = venv_bin / "piper"
+    piper_path.write_text("")
+
+    monkeypatch.setattr(tts_tool.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(tts_tool.sys, "executable", str(python_link))
+
+    assert tts_tool._resolve_piper_binary({"binary_path": "piper"}) == str(piper_path)
+
+
 def test_check_tts_requirements_accepts_piper_with_downloaded_named_model(monkeypatch, tmp_path):
     monkeypatch.setattr(
         tts_tool,
