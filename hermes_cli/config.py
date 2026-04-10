@@ -478,7 +478,9 @@ DEFAULT_CONFIG = {
     # Honcho AI-native memory -- reads ~/.honcho/config.json as single source of truth.
     # This section is only needed for hermes-specific overrides; everything else
     # (apiKey, workspace, peerName, sessions, enabled) comes from the global config.
-    "honcho": {},
+    "honcho": {
+        "timeout": None,  # Optional request timeout override in seconds for Honcho SDK calls
+    },
 
     # IANA timezone (e.g. "Asia/Kolkata", "America/New_York").
     # Empty string means use server-local time.
