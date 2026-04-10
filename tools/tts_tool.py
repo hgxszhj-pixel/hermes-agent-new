@@ -572,10 +572,11 @@ def _parse_piper_model_name(model_name: str) -> tuple[str, str, str]:
     if not normalized:
         raise ValueError("Piper model is not set")
 
+    expected = "Use a full Piper model id like en_US-lessac-medium or pl_PL-gosia-medium"
     parts = normalized.split("-")
     if len(parts) < 3 or "_" not in parts[0]:
         raise ValueError(
-            f"Unsupported Piper model name: {normalized}. Expected format like pl_PL-gosia-medium"
+            f"Unsupported Piper model name: {normalized}. {expected}"
         )
 
     locale = parts[0]
@@ -583,7 +584,7 @@ def _parse_piper_model_name(model_name: str) -> tuple[str, str, str]:
     voice = "-".join(parts[1:-1])
     if not voice:
         raise ValueError(
-            f"Unsupported Piper model name: {normalized}. Expected format like pl_PL-gosia-medium"
+            f"Unsupported Piper model name: {normalized}. {expected}"
         )
     return locale, voice, quality
 

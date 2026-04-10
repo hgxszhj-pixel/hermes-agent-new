@@ -1005,6 +1005,7 @@ _PIPER_LANGUAGE_PRESETS = [
 
 _PIPER_CUSTOM_LANGUAGE_LABEL = "Other / any Piper model"
 _PIPER_VOICE_CATALOG_URL = "https://huggingface.co/rhasspy/piper-voices"
+_PIPER_CUSTOM_MODEL_EXAMPLE = "en_US-lessac-medium"
 
 
 def _find_piper_preset_indices(model_name: str) -> tuple[int, int]:
@@ -1143,9 +1144,15 @@ def _configure_piper_settings(config: dict) -> bool:
         )
         if language_idx == len(_PIPER_LANGUAGE_PRESETS):
             print_info(f"Browse available Piper voices/models: {_PIPER_VOICE_CATALOG_URL}")
+            current_model_value = str(piper_cfg.get("model") or "").strip()
+            default_custom_model = (
+                current_model_value
+                if current_model_value and "_" in current_model_value and "-" in current_model_value
+                else _PIPER_CUSTOM_MODEL_EXAMPLE
+            )
             selected_model = prompt(
-                "Piper model id",
-                str(piper_cfg.get("model") or ""),
+                f"Piper model id (e.g. {_PIPER_CUSTOM_MODEL_EXAMPLE})",
+                default_custom_model,
             ).strip()
         else:
             language_label, voice_presets = _PIPER_LANGUAGE_PRESETS[language_idx]

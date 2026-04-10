@@ -559,7 +559,7 @@ def test_setup_tts_accepts_custom_piper_model_id(tmp_path, monkeypatch):
     def fake_prompt(question, default=None, password=False):
         if question == "Piper binary path":
             return "piper"
-        if question == "Piper model id":
+        if question == "Piper model id (e.g. en_US-lessac-medium)":
             return "en_US-amy-medium"
         raise AssertionError(f"Unexpected prompt call: {question}")
 
