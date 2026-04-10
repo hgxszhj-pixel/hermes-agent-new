@@ -97,8 +97,10 @@ Without ffmpeg, Edge TTS, MiniMax TTS, NeuTTS, and Piper audio are sent as regul
 
 `piper` is a local/offline provider that uses local voice models and no API key.
 
-- `tts.piper.model` is the easiest path: Hermes downloads the selected model into `~/.hermes/tts/piper/` on first use.
+- `hermes setup tts` is the easiest path: pick a language and voice preset, then let Hermes download the model into `~/.hermes/tts/piper/`.
+- `tts.piper.model` stores the selected preset model id.
 - `tts.piper.model_path` is the manual/custom path when you already manage `.onnx` files yourself.
+- Advanced settings like `config_path`, `speaker`, `sample_rate`, and `models_dir` stay available in `config.yaml` for manual setups.
 - Language selection happens through the model name itself, not a separate `language` field.
 - Voice models are local assets and usually take tens to hundreds of MB each, depending on the voice.
 

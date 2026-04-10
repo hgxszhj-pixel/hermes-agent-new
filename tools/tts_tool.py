@@ -537,13 +537,17 @@ def _resolve_piper_binary(piper_config: Dict[str, Any]) -> str:
     if os.path.isabs(raw_binary) or os.sep in raw_binary:
         if os.path.isfile(raw_binary):
             return raw_binary
-        raise FileNotFoundError(f"Piper binary not found: {raw_binary}")
+        raise FileNotFoundError(
+            f"Piper binary not found: {raw_binary}. Install Piper CLI and re-run 'hermes setup tts'."
+        )
 
     resolved = shutil.which(raw_binary)
     if resolved:
         return resolved
 
-    raise FileNotFoundError(f"Piper binary not found: {raw_binary}")
+    raise FileNotFoundError(
+        f"Piper binary not found: {raw_binary}. Install Piper CLI and re-run 'hermes setup tts'."
+    )
 
 
 def _resolve_piper_models_dir(piper_config: Dict[str, Any]) -> Path:
@@ -937,10 +941,8 @@ def check_tts_requirements() -> bool:
         try:
             piper_config = _get_piper_config(tts_config)
             _resolve_piper_binary(piper_config)
-            model_path = str(piper_config.get("model_path") or "").strip()
-            if model_path:
-                return Path(model_path).expanduser().exists()
-            return bool(_resolve_piper_model_name(piper_config))
+            _resolve_piper_model_paths(piper_config, allow_download=False)
+            return True
         except Exception:
             return False
     try:

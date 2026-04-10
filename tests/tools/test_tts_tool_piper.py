@@ -4,7 +4,7 @@ from pathlib import Path
 from tools import tts_tool
 
 
-def test_check_tts_requirements_accepts_piper_with_named_model(monkeypatch):
+def test_check_tts_requirements_accepts_piper_with_downloaded_named_model(monkeypatch, tmp_path):
     monkeypatch.setattr(
         tts_tool,
         "_load_tts_config",
@@ -15,6 +15,11 @@ def test_check_tts_requirements_accepts_piper_with_named_model(monkeypatch):
     monkeypatch.setattr(tts_tool, "_import_openai_client", lambda: (_ for _ in ()).throw(ImportError()))
     monkeypatch.setattr(tts_tool, "_check_neutts_available", lambda: False)
     monkeypatch.setattr(tts_tool, "_resolve_piper_binary", lambda cfg: "/usr/local/bin/piper")
+    monkeypatch.setattr(
+        tts_tool,
+        "_resolve_piper_model_paths",
+        lambda cfg, allow_download=False: (tmp_path / "voice.onnx", tmp_path / "voice.onnx.json", "pl_PL-gosia-medium", tmp_path),
+    )
 
     assert tts_tool.check_tts_requirements() is True
 
@@ -33,6 +38,28 @@ def test_check_tts_requirements_rejects_piper_without_binary(monkeypatch):
         tts_tool,
         "_resolve_piper_binary",
         lambda cfg: (_ for _ in ()).throw(FileNotFoundError("Piper binary not found: missing")),
+    )
+
+    assert tts_tool.check_tts_requirements() is False
+
+
+def test_check_tts_requirements_rejects_piper_when_model_not_downloaded(monkeypatch):
+    monkeypatch.setattr(
+        tts_tool,
+        "_load_tts_config",
+        lambda: {"provider": "piper", "piper": {"binary_path": "piper", "model": "pl_PL-gosia-medium"}},
+    )
+    monkeypatch.setattr(tts_tool, "_import_edge_tts", lambda: (_ for _ in ()).throw(ImportError()))
+    monkeypatch.setattr(tts_tool, "_import_elevenlabs", lambda: (_ for _ in ()).throw(ImportError()))
+    monkeypatch.setattr(tts_tool, "_import_openai_client", lambda: (_ for _ in ()).throw(ImportError()))
+    monkeypatch.setattr(tts_tool, "_check_neutts_available", lambda: False)
+    monkeypatch.setattr(tts_tool, "_resolve_piper_binary", lambda cfg: "/usr/local/bin/piper")
+    monkeypatch.setattr(
+        tts_tool,
+        "_resolve_piper_model_paths",
+        lambda cfg, allow_download=False: (_ for _ in ()).throw(
+            ValueError("Piper model is not downloaded yet: /tmp/pl_PL-gosia-medium.onnx")
+        ),
     )
 
     assert tts_tool.check_tts_requirements() is False
@@ -117,7 +144,9 @@ def test_text_to_speech_tool_reports_missing_piper_binary(monkeypatch, tmp_path)
     monkeypatch.setattr(
         tts_tool,
         "_generate_piper",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError("Piper binary not found: piper")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            FileNotFoundError("Piper binary not found: piper. Install Piper CLI and re-run 'hermes setup tts'.")
+        ),
     )
 
     result = json.loads(tts_tool.text_to_speech_tool("Hello", output_path=str(tmp_path / "out.wav")))

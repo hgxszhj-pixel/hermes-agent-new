@@ -958,10 +958,84 @@ def _install_neutts_deps() -> bool:
         return False
 
 
-def _default_piper_models_dir_display() -> str:
-    from hermes_constants import display_hermes_home
+_PIPER_LANGUAGE_PRESETS = [
+    (
+        "Polish",
+        [
+            ("Gosia (medium, ~63MB)", "pl_PL-gosia-medium"),
+        ],
+    ),
+    (
+        "English (US)",
+        [
+            ("Lessac (medium, ~63MB)", "en_US-lessac-medium"),
+        ],
+    ),
+    (
+        "English (UK)",
+        [
+            ("Alan (medium, ~63MB)", "en_GB-alan-medium"),
+        ],
+    ),
+    (
+        "German",
+        [
+            ("Thorsten (medium, ~63MB)", "de_DE-thorsten-medium"),
+        ],
+    ),
+    (
+        "French",
+        [
+            ("Siwis (medium, ~63MB)", "fr_FR-siwis-medium"),
+        ],
+    ),
+    (
+        "Spanish",
+        [
+            ("Carlos (x_low, ~28MB)", "es_ES-carlfm-x_low"),
+        ],
+    ),
+    (
+        "Italian",
+        [
+            ("Riccardo (x_low, ~28MB)", "it_IT-riccardo-x_low"),
+        ],
+    ),
+]
 
-    return f"{display_hermes_home()}/tts/piper"
+
+def _find_piper_preset_indices(model_name: str) -> tuple[int, int]:
+    normalized = str(model_name or "").strip()
+    for language_idx, (_language, voices) in enumerate(_PIPER_LANGUAGE_PRESETS):
+        for voice_idx, (_label, voice_model) in enumerate(voices):
+            if voice_model == normalized:
+                return language_idx, voice_idx
+    return 0, 0
+
+
+def _print_piper_binary_help(binary_path: str) -> None:
+    print_warning(f"Piper CLI is not installed or not on PATH: {binary_path}")
+    if sys.platform == "darwin":
+        print_info("Install Piper CLI with Homebrew or an official release bundle, then re-run 'hermes setup tts'.")
+    elif sys.platform == "win32":
+        print_info("Install Piper CLI and ensure piper.exe is available on PATH, then re-run 'hermes setup tts'.")
+    else:
+        print_info("Install Piper CLI with your package manager or an official release bundle, then re-run 'hermes setup tts'.")
+
+
+def _download_piper_model_during_setup(config: Dict[str, Any]) -> tuple[bool, Optional[str]]:
+    try:
+        from tools.tts_tool import _get_piper_config, _resolve_piper_model_paths
+
+        model_path, _config_path, model_name, _models_dir = _resolve_piper_model_paths(
+            _get_piper_config(config.get("tts", {})),
+            allow_download=True,
+        )
+        chosen = model_name or model_path.name
+        print_success(f"Piper voice ready: {chosen}")
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
 
 
 def _check_piper_status(config: Dict[str, Any]) -> tuple[bool, Optional[str]]:
@@ -974,49 +1048,84 @@ def _check_piper_status(config: Dict[str, Any]) -> tuple[bool, Optional[str]]:
         model_path_raw = str(piper_config.get("model_path") or "").strip()
         if model_path_raw:
             _resolve_piper_model_paths(piper_config, allow_download=False)
-        elif not str(piper_config.get("model") or "").strip():
-            return False, "set a Piper model or model_path"
+        else:
+            model_name = str(piper_config.get("model") or "").strip()
+            if not model_name:
+                return False, "set a Piper voice or model_path"
+            _resolve_piper_model_paths(piper_config, allow_download=False)
         return True, None
     except FileNotFoundError:
         return False, "Piper binary not found"
+    except ValueError as exc:
+        message = str(exc)
+        if "not downloaded yet" in message:
+            return False, "Piper model not downloaded yet"
+        return False, message
     except Exception as exc:
         return False, str(exc)
 
 
-def _configure_piper_settings(config: dict) -> None:
+def _configure_piper_settings(config: dict) -> bool:
     """Interactive Piper configuration flow."""
     tts_cfg = config.setdefault("tts", {})
     piper_cfg = dict(tts_cfg.get("piper") or {})
 
     print()
     print_info("Piper is a local/offline TTS provider with local voice models.")
-    print_info("Model size depends on the voice you choose, typically tens to hundreds of MB.")
-    print_info("Default models directory: " + _default_piper_models_dir_display())
+    print_info("Install the Piper CLI first, then let Hermes manage the voice model.")
+    print_info("Voice models are local assets and usually take tens to hundreds of MB.")
     print()
 
+    piper_cfg["binary_path"] = prompt("Piper binary path", str(piper_cfg.get("binary_path") or "piper"))
+
+    try:
+        from tools.tts_tool import _resolve_piper_binary
+
+        _resolve_piper_binary(piper_cfg)
+    except FileNotFoundError:
+        print()
+        _print_piper_binary_help(piper_cfg["binary_path"])
+        print()
+        return False
+
     mode_choices = [
-        "Model name (auto-download on first use)",
+        "Preset language and voice",
         "Local model path (manual/custom)",
         "Keep current Piper model settings",
     ]
     default_mode = 1 if str(piper_cfg.get("model_path") or "").strip() else 0
     mode_idx = prompt_choice("How should Hermes use Piper models?", mode_choices, default_mode)
 
-    piper_cfg["binary_path"] = prompt("Piper binary path", str(piper_cfg.get("binary_path") or "piper"))
-    models_dir_default = str(piper_cfg.get("models_dir") or _default_piper_models_dir_display())
-    piper_cfg["models_dir"] = prompt("Piper models directory", models_dir_default)
-
     if mode_idx == 0:
-        current_model = str(piper_cfg.get("model") or "pl_PL-gosia-medium")
-        piper_cfg["model"] = prompt("Piper model name", current_model)
+        current_model = str(piper_cfg.get("model") or "")
+        default_language_idx, default_voice_idx = _find_piper_preset_indices(current_model)
+        language_idx = prompt_choice(
+            "Select Piper language:",
+            [language for language, _voices in _PIPER_LANGUAGE_PRESETS],
+            default_language_idx,
+        )
+        language_label, voice_presets = _PIPER_LANGUAGE_PRESETS[language_idx]
+        voice_idx = prompt_choice(
+            f"Select Piper voice for {language_label}:",
+            [label for label, _model in voice_presets],
+            default_voice_idx if language_idx == default_language_idx else 0,
+        )
+        piper_cfg["model"] = voice_presets[voice_idx][1]
         piper_cfg["model_path"] = ""
+        piper_cfg["config_path"] = ""
+        if prompt_yes_no("Download this Piper voice now?", True):
+            print()
+            print_info("Downloading Piper voice files...")
+            tts_cfg["piper"] = piper_cfg
+            downloaded, reason = _download_piper_model_during_setup(config)
+            if not downloaded:
+                print_warning(f"Could not download Piper voice yet: {reason}")
+                print_info("Hermes can try again later, but Piper will not be fully ready until the model is local.")
     elif mode_idx == 1:
         current_model_path = str(piper_cfg.get("model_path") or "")
         piper_cfg["model_path"] = prompt("Piper model path", current_model_path)
-
-    piper_cfg["config_path"] = prompt("Piper config path (optional)", str(piper_cfg.get("config_path") or ""))
-    piper_cfg["speaker"] = prompt("Piper speaker (optional)", str(piper_cfg.get("speaker") or ""))
-    piper_cfg["sample_rate"] = prompt("Preferred sample rate (optional)", str(piper_cfg.get("sample_rate") or ""))
+    else:
+        print_info("Keeping current Piper model settings.")
 
     tts_cfg["piper"] = piper_cfg
 
@@ -1025,6 +1134,7 @@ def _configure_piper_settings(config: dict) -> None:
         print_success("Piper configuration looks ready")
     else:
         print_warning(f"Piper saved, but needs attention: {reason}")
+    return True
 
 
 def _setup_tts_provider(config: dict):
@@ -1143,7 +1253,9 @@ def _setup_tts_provider(config: dict):
                 print_warning("No API key provided. Falling back to Edge TTS.")
                 selected = "edge"
     elif selected == "piper":
-        _configure_piper_settings(config)
+        if not _configure_piper_settings(config):
+            print_info("Keeping the current TTS provider until Piper CLI is installed.")
+            return
 
     elif selected == "mistral":
         existing = get_env_value("MISTRAL_API_KEY")

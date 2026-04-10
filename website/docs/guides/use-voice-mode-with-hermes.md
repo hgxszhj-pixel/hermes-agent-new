@@ -208,6 +208,8 @@ tts:
     sample_rate: 0
 ```
 
+In the setup wizard, Hermes can guide you through a basic Piper flow: check that the `piper` binary exists, pick a language, pick a voice preset, and download the model into `~/.hermes/tts/piper/`. `model_path` remains available as the manual/custom override for advanced setups.
+
 Hermes stores Piper models under `~/.hermes/tts/piper/` by default. Models are local assets and typically use tens to hundreds of MB each. For Telegram voice bubbles, install `ffmpeg` so Hermes can convert Piper's WAV output to OGG/Opus.
 
 ## Use case 1: CLI voice mode

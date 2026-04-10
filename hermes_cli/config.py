@@ -556,13 +556,13 @@ DEFAULT_CONFIG = {
         },
         "piper": {
             "binary_path": "piper",             # Local/offline Piper CLI binary
-            "model": "pl_PL-gosia-medium",      # Auto-download model id (language is part of the model name)
-            "model_path": "",                   # Optional local .onnx override
+            "model": "pl_PL-gosia-medium",      # Preset model id chosen in setup (language is part of the model name)
+            "model_path": "",                   # Optional local .onnx override for advanced/manual setups
             "config_path": "",                  # Optional local .onnx.json override
             "models_dir": "",                   # Optional model cache dir (default: HERMES_HOME/tts/piper)
             "speaker": "",                      # Optional speaker id/name for multi-speaker voices
             "sample_rate": 0,                   # Optional output sample rate override
-            # Piper models are local/offline and usually take tens to hundreds of MB each
+            # Piper models are local/offline assets and usually take tens to hundreds of MB each
         },
     },
     
