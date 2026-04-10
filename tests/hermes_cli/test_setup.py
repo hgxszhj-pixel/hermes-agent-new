@@ -553,9 +553,7 @@ def test_setup_tts_accepts_custom_piper_model_id(tmp_path, monkeypatch):
         if question == "How should Hermes use Piper models?":
             return 0
         if question == "Select Piper language:":
-            return choices.index("English (US)")
-        if question == "Select Piper voice for English (US):":
-            return choices.index("Other / enter model id")
+            return choices.index("Other / any Piper model")
         raise AssertionError(f"Unexpected prompt_choice call: {question}")
 
     def fake_prompt(question, default=None, password=False):

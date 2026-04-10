@@ -963,7 +963,6 @@ _PIPER_LANGUAGE_PRESETS = [
         "English (US)",
         [
             ("Lessac (medium, ~63MB)", "en_US-lessac-medium"),
-            ("Other / enter model id", "__custom_model__"),
         ],
     ),
     (
@@ -976,38 +975,36 @@ _PIPER_LANGUAGE_PRESETS = [
         "Polish",
         [
             ("Gosia (medium, ~63MB)", "pl_PL-gosia-medium"),
-            ("Other / enter model id", "__custom_model__"),
         ],
     ),
     (
         "German",
         [
             ("Thorsten (medium, ~63MB)", "de_DE-thorsten-medium"),
-            ("Other / enter model id", "__custom_model__"),
         ],
     ),
     (
         "French",
         [
             ("Siwis (medium, ~63MB)", "fr_FR-siwis-medium"),
-            ("Other / enter model id", "__custom_model__"),
         ],
     ),
     (
         "Spanish",
         [
             ("Carlos (x_low, ~28MB)", "es_ES-carlfm-x_low"),
-            ("Other / enter model id", "__custom_model__"),
         ],
     ),
     (
         "Italian",
         [
             ("Riccardo (x_low, ~28MB)", "it_IT-riccardo-x_low"),
-            ("Other / enter model id", "__custom_model__"),
         ],
     ),
 ]
+
+_PIPER_CUSTOM_LANGUAGE_LABEL = "Other / any Piper model"
+_PIPER_VOICE_CATALOG_URL = "https://huggingface.co/rhasspy/piper-voices"
 
 
 def _find_piper_preset_indices(model_name: str) -> tuple[int, int]:
@@ -1138,23 +1135,26 @@ def _configure_piper_settings(config: dict) -> bool:
     if mode_idx == 0:
         current_model = str(piper_cfg.get("model") or "")
         default_language_idx, default_voice_idx = _find_piper_preset_indices(current_model)
+        language_choices = [language for language, _voices in _PIPER_LANGUAGE_PRESETS] + [_PIPER_CUSTOM_LANGUAGE_LABEL]
         language_idx = prompt_choice(
             "Select Piper language:",
-            [language for language, _voices in _PIPER_LANGUAGE_PRESETS],
+            language_choices,
             default_language_idx,
         )
-        language_label, voice_presets = _PIPER_LANGUAGE_PRESETS[language_idx]
-        voice_idx = prompt_choice(
-            f"Select Piper voice for {language_label}:",
-            [label for label, _model in voice_presets],
-            default_voice_idx if language_idx == default_language_idx else 0,
-        )
-        selected_model = voice_presets[voice_idx][1]
-        if selected_model == "__custom_model__":
+        if language_idx == len(_PIPER_LANGUAGE_PRESETS):
+            print_info(f"Browse available Piper voices/models: {_PIPER_VOICE_CATALOG_URL}")
             selected_model = prompt(
                 "Piper model id",
                 str(piper_cfg.get("model") or ""),
             ).strip()
+        else:
+            language_label, voice_presets = _PIPER_LANGUAGE_PRESETS[language_idx]
+            voice_idx = prompt_choice(
+                f"Select Piper voice for {language_label}:",
+                [label for label, _model in voice_presets],
+                default_voice_idx if language_idx == default_language_idx else 0,
+            )
+            selected_model = voice_presets[voice_idx][1]
         piper_cfg["model"] = selected_model
         piper_cfg["model_path"] = ""
         piper_cfg["config_path"] = ""
@@ -1165,6 +1165,7 @@ def _configure_piper_settings(config: dict) -> bool:
             downloaded, reason = _download_piper_model_during_setup(config)
             if not downloaded:
                 print_warning(f"Could not download Piper voice yet: {reason}")
+                print_info(f"Verify the Piper model id in the official voice catalog: {_PIPER_VOICE_CATALOG_URL}")
                 print_info("Hermes can try again later, but Piper will not be fully ready until the model is local.")
     elif mode_idx == 1:
         current_model_path = str(piper_cfg.get("model_path") or "")
