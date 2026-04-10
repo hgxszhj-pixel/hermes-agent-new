@@ -491,6 +491,7 @@ def test_setup_tts_keeps_current_provider_when_piper_binary_missing(tmp_path, mo
 
     monkeypatch.setattr("hermes_cli.setup.prompt_choice", fake_prompt_choice)
     monkeypatch.setattr("hermes_cli.setup.prompt", lambda question, default=None, password=False: "piper")
+    monkeypatch.setattr("hermes_cli.setup.prompt_yes_no", lambda question, default=True: False)
     monkeypatch.setattr(
         "tools.tts_tool._resolve_piper_binary",
         lambda cfg: (_ for _ in ()).throw(FileNotFoundError("Piper binary not found: piper")),
@@ -499,3 +500,44 @@ def test_setup_tts_keeps_current_provider_when_piper_binary_missing(tmp_path, mo
     setup_tts(config)
 
     assert config["tts"]["provider"] == "edge"
+
+
+def test_setup_tts_can_install_missing_piper_into_active_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    config = load_config()
+    install_state = {"installed": False}
+
+    def fake_prompt_choice(question, choices, default=0):
+        if question == "Select TTS provider:":
+            return choices.index("Piper (local/offline, local models, no API key)")
+        if question == "How should Hermes use Piper models?":
+            return 0
+        if question == "Select Piper language:":
+            return choices.index("Polish")
+        if question == "Select Piper voice for Polish:":
+            return 0
+        raise AssertionError(f"Unexpected prompt_choice call: {question}")
+
+    def fake_resolve_binary(_cfg):
+        if not install_state["installed"]:
+            raise FileNotFoundError("Piper binary not found: piper")
+        return "/tmp/venv/bin/piper"
+
+    monkeypatch.setattr("hermes_cli.setup.prompt_choice", fake_prompt_choice)
+    monkeypatch.setattr("hermes_cli.setup.prompt", lambda question, default=None, password=False: "piper")
+    monkeypatch.setattr("hermes_cli.setup.prompt_yes_no", lambda question, default=True: True)
+    monkeypatch.setattr("tools.tts_tool._resolve_piper_binary", fake_resolve_binary)
+    monkeypatch.setattr(
+        "hermes_cli.setup._install_piper_cli",
+        lambda: install_state.__setitem__("installed", True) or True,
+    )
+    monkeypatch.setattr("hermes_cli.setup._download_piper_model_during_setup", lambda cfg: (True, None))
+    monkeypatch.setattr("hermes_cli.setup._check_piper_status", lambda cfg: (True, None))
+
+    setup_tts(config)
+    save_config(config)
+
+    reloaded = load_config()
+    assert install_state["installed"] is True
+    assert reloaded["tts"]["provider"] == "piper"
+    assert reloaded["tts"]["piper"]["model"] == "pl_PL-gosia-medium"

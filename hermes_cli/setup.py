@@ -1015,12 +1015,35 @@ def _find_piper_preset_indices(model_name: str) -> tuple[int, int]:
 
 def _print_piper_binary_help(binary_path: str) -> None:
     print_warning(f"Piper CLI is not installed or not on PATH: {binary_path}")
+    print_info("Hermes can install Piper into its active virtualenv with: python -m pip install -U piper-tts")
     if sys.platform == "darwin":
-        print_info("Install Piper CLI with Homebrew or an official release bundle, then re-run 'hermes setup tts'.")
+        print_info("You can also install Piper CLI manually with Homebrew or an official release bundle.")
     elif sys.platform == "win32":
-        print_info("Install Piper CLI and ensure piper.exe is available on PATH, then re-run 'hermes setup tts'.")
+        print_info("You can also install Piper CLI manually and ensure piper.exe is available on PATH.")
     else:
-        print_info("Install Piper CLI with your package manager or an official release bundle, then re-run 'hermes setup tts'.")
+        print_info("You can also install Piper CLI manually with your package manager or an official release bundle.")
+
+
+def _install_piper_cli() -> bool:
+    """Install Piper CLI into the active Hermes Python environment."""
+    import subprocess
+    import sys
+
+    print()
+    print_info("Installing Piper CLI into the active Hermes environment...")
+    print()
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-U", "piper-tts", "--quiet"],
+            check=True,
+            timeout=300,
+        )
+        print_success("piper-tts installed successfully")
+        return True
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        print_error(f"Failed to install piper-tts: {e}")
+        print_info("Try manually: python -m pip install -U piper-tts")
+        return False
 
 
 def _download_piper_model_during_setup(config: Dict[str, Any]) -> tuple[bool, Optional[str]]:
@@ -1086,7 +1109,17 @@ def _configure_piper_settings(config: dict) -> bool:
         print()
         _print_piper_binary_help(piper_cfg["binary_path"])
         print()
-        return False
+        if prompt_yes_no("Install Piper CLI into the Hermes environment now?", True):
+            if not _install_piper_cli():
+                return False
+            try:
+                _resolve_piper_binary(piper_cfg)
+            except FileNotFoundError:
+                print_warning("Piper CLI still is not available after installation.")
+                print_info("Set an explicit Piper binary path or re-run setup after activating the updated environment.")
+                return False
+        else:
+            return False
 
     mode_choices = [
         "Preset language and voice",
