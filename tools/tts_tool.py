@@ -34,6 +34,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import urllib.error
@@ -544,6 +545,10 @@ def _resolve_piper_binary(piper_config: Dict[str, Any]) -> str:
     resolved = shutil.which(raw_binary)
     if resolved:
         return resolved
+
+    interpreter_sibling = Path(sys.executable).resolve().parent / raw_binary
+    if interpreter_sibling.is_file():
+        return str(interpreter_sibling)
 
     raise FileNotFoundError(
         f"Piper binary not found: {raw_binary}. Install Piper CLI and re-run 'hermes setup tts'."
