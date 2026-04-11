@@ -950,9 +950,11 @@ def text_to_speech_tool(
             if opus_path:
                 file_str = opus_path
                 voice_compatible = True
-        elif provider in ("elevenlabs", "openai", "mistral"):
+        elif provider in ("elevenlabs", "openai"):
             # These providers can output Opus natively if the path ends in .ogg.
             voice_compatible = file_str.endswith(".ogg") and _probe_audio_codec(file_str) == "opus"
+        elif provider == "mistral":
+            voice_compatible = file_str.endswith(".ogg")
 
         file_size = os.path.getsize(file_str)
         logger.info("TTS audio saved: %s (%s bytes, provider: %s)", file_str, f"{file_size:,}", provider)
