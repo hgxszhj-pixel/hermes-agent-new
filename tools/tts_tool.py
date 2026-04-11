@@ -146,6 +146,38 @@ def _has_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
+def _probe_audio_codec(audio_path: str) -> Optional[str]:
+    """Return the primary audio codec name for a file, if ffprobe is available."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+
+    try:
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                audio_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return None
+
+    codec = result.stdout.strip().splitlines()
+    return codec[0].strip().lower() if codec else None
+
+
 def _convert_to_opus(mp3_path: str) -> Optional[str]:
     """
     Convert an MP3 file to OGG Opus format for Telegram voice bubbles.
@@ -162,8 +194,30 @@ def _convert_to_opus(mp3_path: str) -> Optional[str]:
     ogg_path = mp3_path.rsplit(".", 1)[0] + ".ogg"
     try:
         result = subprocess.run(
-            ["ffmpeg", "-i", mp3_path, "-acodec", "libopus",
-             "-ac", "1", "-b:a", "64k", "-vbr", "off", ogg_path, "-y"],
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                mp3_path,
+                "-vn",
+                "-map_metadata",
+                "-1",
+                "-c:a",
+                "libopus",
+                "-f",
+                "ogg",
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-b:a",
+                "64k",
+                "-application",
+                "voip",
+                "-vbr",
+                "off",
+                ogg_path,
+            ],
             capture_output=True, timeout=30,
         )
         if result.returncode != 0:
@@ -171,7 +225,11 @@ def _convert_to_opus(mp3_path: str) -> Optional[str]:
                           result.returncode, result.stderr.decode('utf-8', errors='ignore')[:200])
             return None
         if os.path.exists(ogg_path) and os.path.getsize(ogg_path) > 0:
-            return ogg_path
+            codec = _probe_audio_codec(ogg_path)
+            if codec == "opus":
+                return ogg_path
+            logger.warning("ffmpeg conversion produced %s codec instead of opus: %s", codec or "unknown", ogg_path)
+            return None
     except subprocess.TimeoutExpired:
         logger.warning("ffmpeg OGG conversion timed out after 30s")
     except FileNotFoundError:
@@ -892,7 +950,8 @@ def text_to_speech_tool(
                 file_str = opus_path
                 voice_compatible = True
         elif provider in ("elevenlabs", "openai", "mistral"):
-            voice_compatible = file_str.endswith(".ogg")
+            # These providers can output Opus natively if the path ends in .ogg.
+            voice_compatible = file_str.endswith(".ogg") and _probe_audio_codec(file_str) == "opus"
 
         file_size = os.path.getsize(file_str)
         logger.info("TTS audio saved: %s (%s bytes, provider: %s)", file_str, f"{file_size:,}", provider)

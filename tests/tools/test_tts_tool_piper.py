@@ -161,6 +161,7 @@ def test_text_to_speech_tool_uses_piper_and_converts_for_telegram(tmp_path, monk
     monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: {"provider": "piper", "piper": {"model": "pl_PL-gosia-medium"}})
     monkeypatch.setattr(tts_tool, "_generate_piper", fake_generate)
     monkeypatch.setattr(tts_tool, "_convert_to_opus", lambda _path: str(ogg_path))
+    monkeypatch.setattr(tts_tool, "_probe_audio_codec", lambda _path: "opus")
     ogg_path.write_bytes(b"OggSfake")
 
     result = json.loads(tts_tool.text_to_speech_tool("Czesc", output_path=str(wav_path)))
@@ -170,6 +171,26 @@ def test_text_to_speech_tool_uses_piper_and_converts_for_telegram(tmp_path, monk
     assert result["voice_compatible"] is True
     assert result["file_path"] == str(ogg_path)
     assert result["media_tag"].startswith("[[audio_as_voice]]")
+
+
+def test_text_to_speech_tool_does_not_mark_non_opus_ogg_as_voice(tmp_path, monkeypatch):
+    ogg_path = tmp_path / "tts.ogg"
+    ogg_path.write_bytes(b"OggSfake")
+
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setattr(
+        tts_tool,
+        "_load_tts_config",
+        lambda: {"provider": "openai", "openai": {"model": "gpt-4o-mini-tts", "voice": "alloy"}},
+    )
+    monkeypatch.setattr(tts_tool, "_generate_openai_tts", lambda *_args, **_kwargs: str(ogg_path))
+    monkeypatch.setattr(tts_tool, "_probe_audio_codec", lambda _path: "vorbis")
+
+    result = json.loads(tts_tool.text_to_speech_tool("Czesc", output_path=str(ogg_path)))
+
+    assert result["success"] is True
+    assert result["voice_compatible"] is False
+    assert result["media_tag"] == f"MEDIA:{ogg_path}"
 
 
 def test_text_to_speech_tool_reports_missing_piper_binary(monkeypatch, tmp_path):

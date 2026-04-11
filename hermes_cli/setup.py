@@ -1176,6 +1176,8 @@ def _configure_piper_settings(config: dict) -> bool:
                 print_info("Hermes can try again later, but Piper will not be fully ready until the model is local.")
     elif mode_idx == 1:
         current_model_path = str(piper_cfg.get("model_path") or "")
+        print_info("Point this to the local Piper .onnx model file, not the folder.")
+        print_info("Example: ~/.hermes/tts/piper/en_US-lessac-medium.onnx")
         piper_cfg["model_path"] = prompt("Piper model path", current_model_path)
     else:
         print_info("Keeping current Piper model settings.")
