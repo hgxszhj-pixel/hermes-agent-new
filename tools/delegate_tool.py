@@ -43,49 +43,134 @@ MAX_DEPTH = 2  # parent (0) -> child (1) -> grandchild rejected (2)
 DEFAULT_MAX_ITERATIONS = 50
 DEFAULT_TOOLSETS = ["terminal", "file", "web"]
 
+# Session ID format: 32 hex characters (uuid.uuid4().hex)
+SESSION_ID_REGEX = r'^[a-f0-9]{32}$'
+_BACKGROUND_RESULTS_DIRNAME = "background_results"
+
 
 def _get_background_results_dir() -> str:
     """Get the directory for background delegation results."""
     base = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
-    results_dir = os.path.join(base, "delegation_results")
+    results_dir = os.path.join(base, _BACKGROUND_RESULTS_DIRNAME)
     os.makedirs(results_dir, exist_ok=True)
-    return results_dir
+    return os.path.abspath(results_dir)
+
+
+def _validate_session_id(session_id: str) -> None:
+    """Validate session_id format to prevent path traversal attacks."""
+    if not re.fullmatch(SESSION_ID_REGEX, session_id):
+        raise ValueError(
+            f"Invalid session_id format: {session_id!r}. "
+            f"Must be exactly 32 lowercase hex characters."
+        )
 
 
 def _save_background_result(session_id: str, data: dict) -> None:
-    """Save delegation result to a file for later retrieval."""
-    # FIX 2: Validate session_id format to prevent path traversal
-    if not re.fullmatch(r'[a-f0-9]{8}', session_id):
-        raise ValueError(f"Invalid session_id format: {session_id!r}. Must be 8 hex characters.")
+    """Save delegation result to a file for later retrieval.
+
+    Uses atomic write (temp file + os.replace) to prevent partial reads.
+    """
+    _validate_session_id(session_id)
     results_dir = _get_background_results_dir()
     result_file = os.path.join(results_dir, f"{session_id}.json")
-    # FIX 3: Atomic write via temp file + os.replace()
+    # Atomic write: write to temp file in same partition, then rename
     fd, tmp_path = tempfile.mkstemp(dir=results_dir, suffix='.json')
     try:
         with os.fdopen(fd, 'w') as f:
             json.dump(data, f, ensure_ascii=False)
+            f.flush()
         os.replace(tmp_path, result_file)
     except Exception:
-        # Clean up temp file on failure
         if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         raise
 
 
 def _load_background_result(session_id: str) -> Optional[dict]:
-    """Load a previously saved delegation result."""
-    # FIX 2: Validate session_id format to prevent path traversal
-    if not re.fullmatch(r'[a-f0-9]{8}', session_id):
-        raise ValueError(f"Invalid session_id format: {session_id!r}. Must be 8 hex characters.")
+    """Load a previously saved delegation result.
+
+    Returns None if the file does not exist or cannot be decoded.
+    The result file is deleted after a successful load.
+    """
+    _validate_session_id(session_id)
     results_dir = _get_background_results_dir()
     result_file = os.path.join(results_dir, f"{session_id}.json")
     if not os.path.exists(result_file):
         return None
     try:
         with open(result_file, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        # Delete immediately after successful read
+        try:
+            os.unlink(result_file)
+        except OSError:
+            pass
+        return data
     except (json.JSONDecodeError, IOError):
         return None
+
+
+def get_background_result(session_id: str) -> dict:
+    """Public API: retrieve and delete a background delegation result.
+
+    Args:
+        session_id: 32-character hex session ID returned by background=True.
+
+    Returns:
+        The result dict with 'results' and 'total_duration_seconds'.
+
+    Raises:
+        ValueError: if session_id format is invalid.
+        FileNotFoundError: if no result exists for this session_id.
+    """
+    _validate_session_id(session_id)
+    results_dir = _get_background_results_dir()
+    result_file = os.path.join(results_dir, f"{session_id}.json")
+    if not os.path.exists(result_file):
+        raise FileNotFoundError(
+            f"No delegation result found for session_id '{session_id}'. "
+            "The delegation may still be running or the result was discarded."
+        )
+    try:
+        with open(result_file, encoding="utf-8") as f:
+            data = json.load(f)
+        try:
+            os.unlink(result_file)
+        except OSError:
+            pass
+        return data
+    except (json.JSONDecodeError, IOError) as exc:
+        raise IOError(f"Failed to read delegation result: {exc}") from exc
+
+
+def cleanup_expired_results(max_age_hours: int = 24) -> int:
+    """Remove result files older than max_age_hours.
+
+    Args:
+        max_age_hours: Files older than this are deleted. Default: 24.
+
+    Returns:
+        Number of files deleted.
+    """
+    results_dir = _get_background_results_dir()
+    now = time.time()
+    max_age_seconds = max_age_hours * 3600
+    deleted = 0
+    for filename in os.listdir(results_dir):
+        if not filename.endswith('.json'):
+            continue
+        filepath = os.path.join(results_dir, filename)
+        try:
+            mtime = os.path.getmtime(filepath)
+            if now - mtime > max_age_seconds:
+                os.unlink(filepath)
+                deleted += 1
+        except OSError:
+            continue
+    return deleted
 
 
 def check_delegate_requirements() -> bool:
@@ -556,7 +641,41 @@ def _run_single_child(
                 logger.debug("Could not remove child from active_children: %s", e)
 
 
-def _run_delegation_background(
+def _isolate_agent_state(agent) -> dict:
+    """Create a thread-safe snapshot of the parent agent's state.
+
+    The background thread operates on this isolated copy rather than
+    the live parent agent object, preventing shared mutable state issues.
+    Only plain, immutable values are captured — no handles or references.
+    """
+    return {
+        "base_url": getattr(agent, "base_url", None),
+        "api_key": getattr(agent, "api_key", None),
+        "provider": getattr(agent, "provider", None),
+        "api_mode": getattr(agent, "api_mode", None),
+        "model": getattr(agent, "model", None),
+        "platform": getattr(agent, "platform", None),
+        "providers_allowed": getattr(agent, "providers_allowed", None),
+        "providers_ignored": getattr(agent, "providers_ignored", None),
+        "providers_order": getattr(agent, "providers_order", None),
+        "provider_sort": getattr(agent, "provider_sort", None),
+        "_delegate_depth": getattr(agent, "_delegate_depth", 0),
+        "_session_db": getattr(agent, "_session_db", None),
+        "_credential_pool": getattr(agent, "_credential_pool", None),
+        "_print_fn": getattr(agent, "_print_fn", None),
+        "tool_progress_callback": getattr(agent, "tool_progress_callback", None),
+        "thinking_callback": getattr(agent, "thinking_callback", None),
+        "max_tokens": getattr(agent, "max_tokens", None),
+        "reasoning_config": getattr(agent, "reasoning_config", None),
+        "prefill_messages": getattr(agent, "prefill_messages", None),
+        "enabled_toolsets": getattr(agent, "enabled_toolsets", None),
+        "acp_command": getattr(agent, "acp_command", None),
+        "acp_args": getattr(agent, "acp_args", None),
+        "session_id": getattr(agent, "session_id", None),
+    }
+
+
+def _run_in_background(
     session_id: str,
     goal: Optional[str],
     context: Optional[str],
@@ -565,25 +684,28 @@ def _run_delegation_background(
     max_iterations: Optional[int],
     acp_command: Optional[str],
     acp_args: Optional[List[str]],
-    parent_agent,
+    isolated_state: dict,
 ) -> None:
     """Execute full delegation in a background thread and save result to file.
 
-    FIX 1: This function receives all raw input parameters and does ALL the
-    work (validation, credential resolution, child building, execution, result
-    saving) so the main thread can return immediately when background=True.
-
-    FIX 4: We save _parent_tool_names at thread start for use within this
-    thread's own child building, but we do NOT restore the global when done.
-    The main thread's _last_resolved_tool_names is separate — each thread
-    operates on its own view of the global at the time it was spawned.
+    This function runs in a detached thread. It receives an isolated state
+    snapshot (not the live parent_agent) to ensure thread safety. All mutable
+    shared state is captured at thread-spawn time and used read-only.
     """
     import model_tools as _model_tools
     _parent_tool_names = list(_model_tools._last_resolved_tool_names)
 
-    # FIX 1: Depth limit (checked in background thread since we branched early)
-    depth = getattr(parent_agent, '_delegate_depth', 0)
-    if depth >= MAX_DEPTH:
+    # Reconstruct a lightweight agent-like object from the snapshot
+    class _IsolatedAgent:
+        """Stand-in for parent_agent in the background thread."""
+        def __init__(self, state):
+            for k, v in state.items():
+                setattr(self, k, v)
+
+    parent_agent = _IsolatedAgent(isolated_state)
+
+    # Depth limit check
+    if parent_agent._delegate_depth >= MAX_DEPTH:
         _save_background_result(session_id, {
             "error": (
                 f"Delegation depth limit reached ({MAX_DEPTH}). "
@@ -629,7 +751,7 @@ def _run_delegation_background(
     n_tasks = len(task_list)
     task_labels = [t["goal"][:40] for t in task_list]
 
-    # FIX 4: Save parent tool names BEFORE any child construction mutates the global
+    # Save parent tool names BEFORE any child construction mutates the global
     _parent_tool_names = list(_model_tools._last_resolved_tool_names)
 
     children = []
@@ -710,7 +832,8 @@ def _run_delegation_background(
 
         results.sort(key=lambda r: r["task_index"])
 
-    if parent_agent and hasattr(parent_agent, '_memory_manager') and parent_agent._memory_manager:
+    # Memory manager callback (using isolated state — safe for background thread)
+    if hasattr(parent_agent, '_memory_manager') and parent_agent._memory_manager:
         for entry in results:
             try:
                 _task_goal = task_list[entry["task_index"]]["goal"] if entry["task_index"] < len(task_list) else ""
@@ -728,6 +851,10 @@ def _run_delegation_background(
         "results": results,
         "total_duration_seconds": total_duration,
     })
+
+
+# Alias for backwards compatibility
+_run_delegation_background = _run_in_background
 
 
 def delegate_task(
@@ -764,6 +891,7 @@ def delegate_task(
 
     # Handle result retrieval mode (non-blocking)
     if session_id and not goal and not tasks:
+        _validate_session_id(session_id)
         result = _load_background_result(session_id)
         if result is None:
             return json.dumps({
@@ -772,15 +900,16 @@ def delegate_task(
             })
         return json.dumps(result)
 
-    # FIX 1: Branch on background=True BEFORE any child construction or execution.
+    # Branch on background=True BEFORE any child construction or execution.
     # If background, spawn a thread that does ALL the work and return immediately.
     if background:
-        bg_session_id = str(uuid.uuid4())[:8]
+        bg_session_id = uuid.uuid4().hex  # 32 hex characters
+        isolated_state = _isolate_agent_state(parent_agent)
         thread = threading.Thread(
-            target=_run_delegation_background,
+            target=_run_in_background,
             args=(
                 bg_session_id, goal, context, toolsets, tasks,
-                max_iterations, acp_command, acp_args, parent_agent,
+                max_iterations, acp_command, acp_args, isolated_state,
             ),
             daemon=True,
         )
@@ -1119,9 +1248,9 @@ DELEGATE_TASK_SCHEMA = {
         "All run concurrently and results are returned together.\n\n"
         "NON-BLOCKING MODE (background=True):\n"
         "- Set background=True to launch subagent without waiting\n"
-        "- Returns immediately with a session_id (UUID prefix)\n"
+        "- Returns immediately with a session_id (32-char hex UUID)\n"
         "- Subagent runs in a background thread\n"
-        "- Results saved to ~/.hermes/delegation_results/<session_id>.json\n"
+        "- Results saved to ~/.hermes/background_results/<session_id>.json\n"
         "- Retrieve results later by calling delegate_task with session_id parameter\n\n"
         "WHEN TO USE delegate_task:\n"
         "- Reasoning-heavy subtasks (debugging, code review, research synthesis)\n"

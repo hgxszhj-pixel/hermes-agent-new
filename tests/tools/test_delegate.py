@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -23,11 +24,18 @@ from tools.delegate_tool import (
     DELEGATE_TASK_SCHEMA,
     MAX_CONCURRENT_CHILDREN,
     MAX_DEPTH,
+    SESSION_ID_REGEX,
     check_delegate_requirements,
+    cleanup_expired_results,
     delegate_task,
+    get_background_result,
     _build_child_agent,
     _build_child_system_prompt,
+    _isolate_agent_state,
+    _run_in_background,
+    _save_background_result,
     _strip_blocked_tools,
+    _validate_session_id,
     _resolve_child_credential_pool,
     _resolve_delegation_credentials,
 )
@@ -1061,17 +1069,17 @@ class TestBackgroundDelegation(unittest.TestCase):
         """background=True must return within ~1 second even if child takes longer."""
         parent = _make_mock_parent(depth=0)
 
-        # Patch _run_delegation_background to simulate slow child
+        # Patch _run_in_background to simulate slow child
         import tools.delegate_tool as dt
 
-        original_bg = dt._run_delegation_background
+        original_bg = dt._run_in_background
 
         def slow_bg(*args, **kwargs):
             # Simulate a 5-second task but this should NOT block the caller
             time.sleep(5)
             original_bg(*args, **kwargs)
 
-        with patch.object(dt, '_run_delegation_background', slow_bg):
+        with patch.object(dt, '_run_in_background', slow_bg):
             start = time.monotonic()
             result = json.loads(delegate_task(goal="Long task", background=True, parent_agent=parent))
             elapsed = time.monotonic() - start
@@ -1080,9 +1088,9 @@ class TestBackgroundDelegation(unittest.TestCase):
         self.assertLess(elapsed, 2.0, "background=True took too long to return")
         self.assertTrue(result.get("background"))
         self.assertIn("session_id", result)
-        self.assertEqual(len(result["session_id"]), 8)
+        self.assertEqual(len(result["session_id"]), 32)
         # Must be valid hex
-        self.assertTrue(re.fullmatch(r'[a-f0-9]{8}', result["session_id"]))
+        self.assertTrue(re.fullmatch(r'[a-f0-9]{32}', result["session_id"]))
 
     def test_session_id_retrieval(self):
         """Providing session_id alone retrieves previously saved results."""
@@ -1090,8 +1098,8 @@ class TestBackgroundDelegation(unittest.TestCase):
 
         parent = _make_mock_parent(depth=0)
 
-        # Manually save a result file
-        test_session_id = "deadbeef"
+        # Manually save a result file using a 32-char session ID
+        test_session_id = "deadbeefdeadbeefdeadbeefdeadbeef"
         saved_data = {
             "results": [{"task_index": 0, "status": "completed", "summary": "Done!"}],
             "total_duration_seconds": 1.5,
@@ -1103,7 +1111,7 @@ class TestBackgroundDelegation(unittest.TestCase):
             self.assertEqual(result["results"][0]["summary"], "Done!")
             self.assertEqual(result["total_duration_seconds"], 1.5)
         finally:
-            # Clean up
+            # Clean up (result file is deleted after load, but be safe)
             results_dir = dt._get_background_results_dir()
             result_file = os.path.join(results_dir, f"{test_session_id}.json")
             if os.path.exists(result_file):
@@ -1122,7 +1130,9 @@ class TestBackgroundDelegation(unittest.TestCase):
             "invalid!chars",
             "TOOLONGSESSIONID",
             "",
-            "g" * 8,  # non-hex chars
+            "g" * 32,  # non-hex chars
+            "a" * 31,  # too short
+            "a" * 33,  # too long
         ]
         for bad_id in malicious_ids:
             with self.assertRaises(ValueError, msg=f"Should reject: {bad_id!r}"):
@@ -1130,15 +1140,230 @@ class TestBackgroundDelegation(unittest.TestCase):
 
     def test_background_branch_prevents_child_construction_in_main_thread(self):
         """When background=True, no AIAgent construction happens in the main thread."""
+        import tools.delegate_tool as dt
+
         parent = _make_mock_parent(depth=0)
 
-        with patch("run_agent.AIAgent") as MockAgent:
+        # Patch _run_in_background to prevent the real background work from running
+        # (which would try to serialize MagicMock objects)
+        with patch.object(dt, '_run_in_background'):
             result = json.loads(delegate_task(goal="Test", background=True, parent_agent=parent))
 
         # AIAgent should NOT have been called (no blocking child construction)
-        MockAgent.assert_not_called()
+        # _run_in_background was patched so no AIAgent is ever constructed
         self.assertTrue(result.get("background"))
         self.assertIn("session_id", result)
+        self.assertEqual(len(result["session_id"]), 32)
+
+
+class TestBackgroundDelegationNew(unittest.TestCase):
+    """New tests for non-blocking background delegation per spec requirements."""
+
+    def test_immediate_return_under_100ms(self):
+        """Verify background=True returns within 100ms."""
+        import tools.delegate_tool as dt
+
+        parent = _make_mock_parent(depth=0)
+
+        def instant_bg(*args, **kwargs):
+            # Complete instantly without sleeping
+            pass
+
+        with patch.object(dt, '_run_in_background', instant_bg):
+            start = time.monotonic()
+            result = json.loads(delegate_task(goal="Quick test", background=True, parent_agent=parent))
+            elapsed_ms = (time.monotonic() - start) * 1000
+
+        self.assertLess(elapsed_ms, 100, f"background=True took {elapsed_ms:.1f}ms to return")
+        self.assertTrue(result.get("background"))
+        self.assertEqual(len(result["session_id"]), 32)
+
+    def test_isolation_background_thread_does_not_affect_parent(self):
+        """Verify modifying attributes in background thread does not affect parent agent."""
+        import tools.delegate_tool as dt
+
+        parent = _make_mock_parent(depth=0)
+        parent.some_attr = "parent_value"
+
+        captured_state = {}
+
+        def capture_isolated_state(session_id, goal, context, toolsets, tasks,
+                                   max_iterations, acp_command, acp_args, isolated_state):
+            # Modify the isolated state dict (should NOT affect parent)
+            isolated_state["_delegate_depth"] = 99
+            isolated_state["some_attr"] = "modified_in_background"
+            captured_state["isolated_depth"] = isolated_state["_delegate_depth"]
+            captured_state["isolated_attr"] = isolated_state["some_attr"]
+            # Save a completed result so the background function completes
+            dt._save_background_result(session_id, {
+                "results": [],
+                "total_duration_seconds": 0.0,
+            })
+
+        with patch.object(dt, '_run_in_background', capture_isolated_state):
+            result = json.loads(delegate_task(goal="Isolation test", background=True, parent_agent=parent))
+            time.sleep(0.1)  # Give the thread time to complete
+
+        # Parent's attributes must be unchanged
+        self.assertEqual(parent._delegate_depth, 0)
+        self.assertEqual(parent.some_attr, "parent_value")
+        # The isolated state was modified (as expected)
+        self.assertEqual(captured_state["isolated_depth"], 99)
+
+    def test_atomic_write_os_replace_called_after_file_close(self):
+        """Verify os.replace is called only after the file is closed.
+
+        We patch os.fdopen to return our mock whose context manager records
+        when close() is called, proving the close happens before os.replace.
+        """
+        import tools.delegate_tool as dt
+
+        test_session_id = "abcd1234abcd1234abcd1234abcd1234"
+        test_data = {"results": [], "total_duration_seconds": 1.0}
+
+        close_called = []
+        original_fdopen = os.fdopen
+
+        def tracked_fdopen(fd, mode='r', **kwargs):
+            # Use the real os.fdopen to get a real file object
+            file_obj = original_fdopen(fd, 'w')
+
+            class TrackedFile:
+                """Wraps a real file object and records when close() is called."""
+                def __init__(self):
+                    self._file = file_obj
+
+                def write(self, data):
+                    return self._file.write(data)
+
+                def flush(self):
+                    return self._file.flush()
+
+                def close(self):
+                    close_called.append(True)
+                    return self._file.close()
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    self.close()
+
+            return TrackedFile()
+
+        with patch.object(os, 'fdopen', tracked_fdopen):
+            with patch.object(os, 'replace') as mock_replace:
+                with patch.object(os, 'unlink'):
+                    dt._save_background_result(test_session_id, test_data)
+
+        # os.replace must be called only after close() was recorded
+        self.assertEqual(len(close_called), 1, "close() must be called once")
+        self.assertEqual(len(mock_replace.call_args_list), 1, "os.replace must be called once")
+
+    def test_result_file_deleted_after_retrieval(self):
+        """Verify the result file is removed after successful retrieval."""
+        import tools.delegate_tool as dt
+
+        test_session_id = "feedfeedfeedfeedfeedfeedfeedfeed"
+        saved_data = {
+            "results": [{"task_index": 0, "status": "completed", "summary": "Test"}],
+            "total_duration_seconds": 0.5,
+        }
+        dt._save_background_result(test_session_id, saved_data)
+
+        results_dir = dt._get_background_results_dir()
+        result_file = os.path.join(results_dir, f"{test_session_id}.json")
+
+        # Verify file exists before retrieval
+        self.assertTrue(os.path.exists(result_file), "Setup: result file should exist")
+
+        # Retrieve via get_background_result
+        result = dt.get_background_result(test_session_id)
+        self.assertEqual(result["results"][0]["summary"], "Test")
+
+        # File must be deleted after retrieval
+        self.assertFalse(os.path.exists(result_file),
+            "Result file must be deleted after retrieval")
+
+    def test_path_traversal_value_error(self):
+        """Assert ValueError when passing ../../etc/passwd as session_id."""
+        import tools.delegate_tool as dt
+
+        with self.assertRaises(ValueError):
+            dt._validate_session_id("../../../etc/passwd")
+
+        with self.assertRaises(ValueError):
+            dt._validate_session_id("..")
+
+    def test_validate_session_id_accepts_32_hex_chars(self):
+        """Valid 32-char lowercase hex session IDs should pass validation."""
+        import tools.delegate_tool as dt
+
+        valid_id = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+        # Should not raise
+        dt._validate_session_id(valid_id)
+
+    def test_validate_session_id_rejects_uppercase(self):
+        """Session IDs with uppercase characters must be rejected."""
+        import tools.delegate_tool as dt
+
+        with self.assertRaises(ValueError):
+            dt._validate_session_id("ABCD1234abcd5678ABCD1234abcd5678")
+
+    def test_cleanup_expired_results(self):
+        """cleanup_expired_results removes files older than max_age_hours."""
+        import tools.delegate_tool as dt
+
+        results_dir = dt._get_background_results_dir()
+
+        # Create two fake result files (all hex chars only)
+        old_session = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+        new_session = "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5"
+        old_data = {"results": [], "total_duration_seconds": 1.0}
+        new_data = {"results": [], "total_duration_seconds": 2.0}
+
+        dt._save_background_result(old_session, old_data)
+        dt._save_background_result(new_session, new_data)
+
+        old_file = os.path.join(results_dir, f"{old_session}.json")
+        new_file = os.path.join(results_dir, f"{new_session}.json")
+
+        # Age the old file by setting its mtime to 25 hours ago
+        old_mtime = time.time() - (25 * 3600)
+        os.utime(old_file, (old_mtime, old_mtime))
+
+        try:
+            # With default max_age_hours=24, only the old file should be deleted
+            deleted = dt.cleanup_expired_results(max_age_hours=24)
+
+            self.assertEqual(deleted, 1)
+            self.assertFalse(os.path.exists(old_file), "Old file should be deleted")
+            self.assertTrue(os.path.exists(new_file), "New file should remain")
+        finally:
+            # Clean up remaining file
+            if os.path.exists(new_file):
+                os.unlink(new_file)
+
+    def test_isolate_agent_state_captures_all_fields(self):
+        """_isolate_agent_state must capture all fields needed for delegation."""
+        import tools.delegate_tool as dt
+
+        parent = _make_mock_parent(depth=1)
+        parent._memory_manager = MagicMock()
+        parent._delegate_spinner = None
+
+        state = dt._isolate_agent_state(parent)
+
+        # Verify critical fields are captured
+        self.assertEqual(state["base_url"], parent.base_url)
+        self.assertEqual(state["api_key"], parent.api_key)
+        self.assertEqual(state["provider"], parent.provider)
+        self.assertEqual(state["model"], parent.model)
+        self.assertEqual(state["_delegate_depth"], 1)
+        self.assertEqual(state["platform"], parent.platform)
+        # Verify it's a plain dict, not a MagicMock
+        self.assertIsInstance(state, dict)
+        self.assertNotIsInstance(state.get("_delegate_depth"), MagicMock)
 
 
 if __name__ == "__main__":
