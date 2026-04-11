@@ -25,6 +25,7 @@ from tools.delegate_tool import (
     MAX_CONCURRENT_CHILDREN,
     MAX_DEPTH,
     SESSION_ID_REGEX,
+    cancel_background_delegation,
     check_delegate_requirements,
     cleanup_expired_results,
     delegate_task,
@@ -1069,28 +1070,37 @@ class TestBackgroundDelegation(unittest.TestCase):
         """background=True must return within ~1 second even if child takes longer."""
         parent = _make_mock_parent(depth=0)
 
-        # Patch _run_in_background to simulate slow child
         import tools.delegate_tool as dt
 
-        original_bg = dt._run_in_background
+        bg_called = threading.Event()
+        captured = {}
 
-        def slow_bg(*args, **kwargs):
-            # Simulate a 5-second task but this should NOT block the caller
-            time.sleep(5)
-            original_bg(*args, **kwargs)
+        def fake_bg(session_id, goal, context, toolsets, tasks,
+                    max_iterations, acp_command, acp_args, isolated_state,
+                    stop_event=None):
+            captured["session_id"] = session_id
+            captured["goal"] = goal
+            bg_called.set()
+            # Simulate slow work without actually doing delegation
+            time.sleep(0.05)
 
-        with patch.object(dt, '_run_in_background', slow_bg):
+        # Patch the thread target directly (_background_thread_main calls
+        # _run_in_background internally, so patching _run_in_background here
+        # only affects the inner call — patch _background_thread_main instead)
+        with patch.object(dt, '_background_thread_main', fake_bg):
             start = time.monotonic()
             result = json.loads(delegate_task(goal="Long task", background=True, parent_agent=parent))
             elapsed = time.monotonic() - start
+            # Give the fake bg thread a moment to finish its work
+            bg_called.wait(timeout=1.0)
 
-        # Must return immediately (within 2 seconds)
         self.assertLess(elapsed, 2.0, "background=True took too long to return")
         self.assertTrue(result.get("background"))
         self.assertIn("session_id", result)
         self.assertEqual(len(result["session_id"]), 32)
-        # Must be valid hex
         self.assertTrue(re.fullmatch(r'[a-f0-9]{32}', result["session_id"]))
+        self.assertEqual(captured["goal"], "Long task")
+        self.assertEqual(captured["session_id"], result["session_id"])
 
     def test_session_id_retrieval(self):
         """Providing session_id alone retrieves previously saved results."""
@@ -1160,23 +1170,40 @@ class TestBackgroundDelegationNew(unittest.TestCase):
     """New tests for non-blocking background delegation per spec requirements."""
 
     def test_immediate_return_under_100ms(self):
-        """Verify background=True returns within 100ms."""
+        """Verify background=True returns before the worker finishes."""
         import tools.delegate_tool as dt
 
         parent = _make_mock_parent(depth=0)
+        worker_started = threading.Event()
+        allow_worker_to_finish = threading.Event()
+        worker_finished = threading.Event()
+        captured_stop_event = {}
 
-        def instant_bg(*args, **kwargs):
-            # Complete instantly without sleeping
-            pass
+        def blocking_bg(session_id, goal, context, toolsets, tasks,
+                        max_iterations, acp_command, acp_args, isolated_state,
+                        stop_event=None):
+            captured_stop_event["event"] = stop_event
+            worker_started.set()
+            allow_worker_to_finish.wait(timeout=1.0)
+            dt._save_background_result(session_id, {
+                "results": [],
+                "total_duration_seconds": 0.0,
+            })
+            worker_finished.set()
 
-        with patch.object(dt, '_run_in_background', instant_bg):
-            start = time.monotonic()
+        with patch.object(dt, '_run_in_background', blocking_bg):
             result = json.loads(delegate_task(goal="Quick test", background=True, parent_agent=parent))
-            elapsed_ms = (time.monotonic() - start) * 1000
+            self.assertTrue(worker_started.wait(timeout=1.0))
+            returned_before_completion = not worker_finished.is_set()
+            self.assertTrue(returned_before_completion, "delegate_task waited for the background worker to finish")
+            self.assertTrue(cancel_background_delegation(result["session_id"]))
+            self.assertTrue(captured_stop_event["event"].is_set())
+            allow_worker_to_finish.set()
+            self.assertTrue(worker_finished.wait(timeout=1.0))
 
-        self.assertLess(elapsed_ms, 100, f"background=True took {elapsed_ms:.1f}ms to return")
         self.assertTrue(result.get("background"))
         self.assertEqual(len(result["session_id"]), 32)
+        dt.get_background_result(result["session_id"])
 
     def test_isolation_background_thread_does_not_affect_parent(self):
         """Verify modifying attributes in background thread does not affect parent agent."""
@@ -1186,6 +1213,7 @@ class TestBackgroundDelegationNew(unittest.TestCase):
         parent.some_attr = "parent_value"
 
         captured_state = {}
+        completed_event = threading.Event()
 
         def capture_isolated_state(session_id, goal, context, toolsets, tasks,
                                    max_iterations, acp_command, acp_args, isolated_state,
@@ -1200,16 +1228,18 @@ class TestBackgroundDelegationNew(unittest.TestCase):
                 "results": [],
                 "total_duration_seconds": 0.0,
             })
+            completed_event.set()
 
         with patch.object(dt, '_run_in_background', capture_isolated_state):
             result = json.loads(delegate_task(goal="Isolation test", background=True, parent_agent=parent))
-            time.sleep(0.1)  # Give the thread time to complete
+            self.assertTrue(completed_event.wait(timeout=1.0))
 
         # Parent's attributes must be unchanged
         self.assertEqual(parent._delegate_depth, 0)
         self.assertEqual(parent.some_attr, "parent_value")
         # The isolated state was modified (as expected)
         self.assertEqual(captured_state["isolated_depth"], 99)
+        dt.get_background_result(result["session_id"])
 
     def test_atomic_write_os_replace_called_after_file_close(self):
         """Verify os.replace is called only after the file is closed.
@@ -1352,6 +1382,7 @@ class TestBackgroundDelegationNew(unittest.TestCase):
         parent = _make_mock_parent(depth=1)
         parent._memory_manager = MagicMock()
         parent._delegate_spinner = None
+        parent.valid_tool_names = ["terminal", "read_file"]
 
         state = dt._isolate_agent_state(parent)
 
@@ -1362,6 +1393,7 @@ class TestBackgroundDelegationNew(unittest.TestCase):
         self.assertEqual(state["model"], parent.model)
         self.assertEqual(state["_delegate_depth"], 1)
         self.assertEqual(state["platform"], parent.platform)
+        self.assertEqual(state["valid_tool_names"], parent.valid_tool_names)
         # Verify it's a plain dict, not a MagicMock
         self.assertIsInstance(state, dict)
         self.assertNotIsInstance(state.get("_delegate_depth"), MagicMock)

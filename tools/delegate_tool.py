@@ -46,6 +46,8 @@ DEFAULT_TOOLSETS = ["terminal", "file", "web"]
 # Session ID format: 32 hex characters (uuid.uuid4().hex)
 SESSION_ID_REGEX = r'^[a-f0-9]{32}$'
 _BACKGROUND_RESULTS_DIRNAME = "background_results"
+_BACKGROUND_STOP_EVENTS: Dict[str, threading.Event] = {}
+_BACKGROUND_STOP_EVENTS_LOCK = threading.Lock()
 
 
 def _get_background_results_dir() -> str:
@@ -76,7 +78,7 @@ def _save_background_result(session_id: str, data: dict) -> None:
     # Atomic write: write to temp file in same partition, then rename
     fd, tmp_path = tempfile.mkstemp(dir=results_dir, suffix='.json')
     try:
-        with os.fdopen(fd, 'w') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False)
             f.flush()
         os.replace(tmp_path, result_file)
@@ -144,6 +146,33 @@ def get_background_result(session_id: str) -> dict:
         return data
     except (json.JSONDecodeError, IOError) as exc:
         raise IOError(f"Failed to read delegation result: {exc}") from exc
+
+
+def _register_background_stop_event(session_id: str, stop_event: threading.Event) -> None:
+    """Register the cancellation event for a running background delegation."""
+    with _BACKGROUND_STOP_EVENTS_LOCK:
+        _BACKGROUND_STOP_EVENTS[session_id] = stop_event
+
+
+def _discard_background_stop_event(session_id: str) -> None:
+    """Drop any tracked cancellation event for a background delegation."""
+    with _BACKGROUND_STOP_EVENTS_LOCK:
+        _BACKGROUND_STOP_EVENTS.pop(session_id, None)
+
+
+def cancel_background_delegation(session_id: str) -> bool:
+    """Request cancellation of a running background delegation.
+
+    Returns True when a tracked background delegation was found and signaled,
+    or False when no active delegation is registered for the session_id.
+    """
+    _validate_session_id(session_id)
+    with _BACKGROUND_STOP_EVENTS_LOCK:
+        stop_event = _BACKGROUND_STOP_EVENTS.get(session_id)
+    if stop_event is None:
+        return False
+    stop_event.set()
+    return True
 
 
 def cleanup_expired_results(max_age_hours: int = 24) -> int:
@@ -487,8 +516,10 @@ def _run_single_child(
     # Restore parent tool names using the value saved before child construction
     # mutated the global. This is the correct parent toolset, not the child's.
     import model_tools
+    with model_tools._last_resolved_tool_names_lock:
+        _fallback_tool_names = list(model_tools._last_resolved_tool_names)
     _saved_tool_names = getattr(child, "_delegate_saved_tool_names",
-                                list(model_tools._last_resolved_tool_names))
+                                _fallback_tool_names)
 
     child_pool = getattr(child, '_credential_pool', None)
     leased_cred_id = None
@@ -624,7 +655,8 @@ def _run_single_child(
 
         saved_tool_names = getattr(child, "_delegate_saved_tool_names", None)
         if isinstance(saved_tool_names, list):
-            model_tools._last_resolved_tool_names = list(saved_tool_names)
+            with model_tools._last_resolved_tool_names_lock:
+                model_tools._last_resolved_tool_names = list(saved_tool_names)
 
         # Remove child from active tracking
 
@@ -669,6 +701,7 @@ def _isolate_agent_state(agent) -> dict:
         "reasoning_config": getattr(agent, "reasoning_config", None),
         "prefill_messages": getattr(agent, "prefill_messages", None),
         "enabled_toolsets": getattr(agent, "enabled_toolsets", None),
+        "valid_tool_names": list(getattr(agent, "valid_tool_names", []) or []),
         "acp_command": getattr(agent, "acp_command", None),
         "acp_args": getattr(agent, "acp_args", None),
         "session_id": getattr(agent, "session_id", None),
@@ -684,7 +717,8 @@ def _execute_delegation(
     max_iterations: Optional[int],
     acp_command: Optional[str],
     acp_args: Optional[List[str]],
-    isolated_state: dict,
+    parent_agent=None,
+    isolated_state: Optional[dict] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> dict:
     """Shared delegation pipeline used by both sync and background paths.
@@ -698,14 +732,18 @@ def _execute_delegation(
     """
     import model_tools as _model_tools
 
-    # Reconstruct a lightweight agent-like object from the snapshot
-    class _IsolatedAgent:
-        """Stand-in for parent_agent in the background thread."""
-        def __init__(self, state):
-            for k, v in state.items():
-                setattr(self, k, v)
+    if parent_agent is None:
+        if isolated_state is None:
+            raise ValueError("Background delegation requires isolated_state when parent_agent is not provided.")
 
-    parent_agent = _IsolatedAgent(isolated_state)
+        # Reconstruct a lightweight agent-like object from the snapshot
+        class _IsolatedAgent:
+            """Stand-in for parent_agent in the background thread."""
+            def __init__(self, state):
+                for k, v in state.items():
+                    setattr(self, k, v)
+
+        parent_agent = _IsolatedAgent(isolated_state)
 
     # Depth limit check
     if parent_agent._delegate_depth >= MAX_DEPTH:
@@ -779,7 +817,8 @@ def _execute_delegation(
     task_labels = [t["goal"][:40] for t in task_list]
 
     # Save parent tool names BEFORE any child construction mutates the global
-    _parent_tool_names = list(_model_tools._last_resolved_tool_names)
+    with _model_tools._last_resolved_tool_names_lock:
+        _parent_tool_names = list(_model_tools._last_resolved_tool_names)
 
     children = []
     try:
@@ -798,7 +837,8 @@ def _execute_delegation(
             children.append((i, t, child))
     finally:
         # Authoritative restore: reset global to parent's tool names after all children built
-        _model_tools._last_resolved_tool_names = _parent_tool_names
+        with _model_tools._last_resolved_tool_names_lock:
+            _model_tools._last_resolved_tool_names = list(_parent_tool_names)
 
     # Check stop signal after child building
     if stop_event is not None and stop_event.is_set():
@@ -938,9 +978,40 @@ def _run_in_background(
         max_iterations=max_iterations,
         acp_command=acp_command,
         acp_args=acp_args,
+        parent_agent=None,
         isolated_state=isolated_state,
         stop_event=stop_event,
     )
+
+
+def _background_thread_main(
+    session_id: str,
+    goal: Optional[str],
+    context: Optional[str],
+    toolsets: Optional[List[str]],
+    tasks: Optional[List[Dict[str, Any]]],
+    max_iterations: Optional[int],
+    acp_command: Optional[str],
+    acp_args: Optional[List[str]],
+    isolated_state: dict,
+    stop_event: Optional[threading.Event] = None,
+) -> None:
+    """Run a background delegation and always clean up its cancellation state."""
+    try:
+        _run_in_background(
+            session_id=session_id,
+            goal=goal,
+            context=context,
+            toolsets=toolsets,
+            tasks=tasks,
+            max_iterations=max_iterations,
+            acp_command=acp_command,
+            acp_args=acp_args,
+            isolated_state=isolated_state,
+            stop_event=stop_event,
+        )
+    finally:
+        _discard_background_stop_event(session_id)
 
 
 # Alias for backwards compatibility
@@ -971,6 +1042,8 @@ def delegate_task(
       - Subagent runs in a background thread
       - Results saved to ~/.hermes/background_results/<session_id>.json
       - Retrieve results with session_id parameter
+      - Python callers can stop a running background delegation with
+        cancel_background_delegation(session_id)
 
     Retrieve background results:
       - Pass session_id to get previously saved results
@@ -996,8 +1069,9 @@ def delegate_task(
         bg_session_id = uuid.uuid4().hex  # 32 hex characters
         isolated_state = _isolate_agent_state(parent_agent)
         stop_event = threading.Event()
+        _register_background_stop_event(bg_session_id, stop_event)
         thread = threading.Thread(
-            target=_run_in_background,
+            target=_background_thread_main,
             args=(
                 bg_session_id, goal, context, toolsets, tasks,
                 max_iterations, acp_command, acp_args, isolated_state,
@@ -1005,7 +1079,11 @@ def delegate_task(
             ),
             daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            _discard_background_stop_event(bg_session_id)
+            raise
         return json.dumps({
             "background": True,
             "session_id": bg_session_id,
@@ -1023,7 +1101,8 @@ def delegate_task(
         max_iterations=max_iterations,
         acp_command=acp_command,
         acp_args=acp_args,
-        isolated_state=_isolate_agent_state(parent_agent),
+        parent_agent=parent_agent,
+        isolated_state=None,
         stop_event=None,
     )
 
@@ -1191,10 +1270,12 @@ DELEGATE_TASK_SCHEMA = {
         "All run concurrently and results are returned together.\n\n"
         "NON-BLOCKING MODE (background=True):\n"
         "- Set background=True to launch subagent without waiting\n"
-        "- Returns immediately with a session_id (32-char hex UUID)\n"
+        "- Returns immediately with a session_id (32-character lowercase hex string)\n"
         "- Subagent runs in a background thread\n"
         "- Results saved to ~/.hermes/background_results/<session_id>.json\n"
         "- Retrieve results later by calling delegate_task with session_id parameter\n\n"
+        "- Python callers can stop a running background delegation with "
+        "cancel_background_delegation(session_id)\n\n"
         "WHEN TO USE delegate_task:\n"
         "- Reasoning-heavy subtasks (debugging, code review, research synthesis)\n"
         "- Tasks that would flood your context with intermediate data\n"
@@ -1310,7 +1391,8 @@ DELEGATE_TASK_SCHEMA = {
                 "description": (
                     "Pass a session_id to retrieve results from a previously launched "
                     "background delegation. When provided without goal/tasks, returns the "
-                    "saved result. session_id is the UUID prefix returned by background=True."
+                    "saved result. session_id must be the full 32-character lowercase "
+                    "hex string returned by background=True."
                 ),
             },
         },
