@@ -54,20 +54,33 @@ class TestAnthropicDotToHyphen:
 
 # ── OpenCode Zen regression ────────────────────────────────────────────
 
-class TestOpenCodeZenDotToHyphen:
-    """OpenCode Zen follows Anthropic convention (dots→hyphens)."""
+class TestOpenCodeZenNormalization:
+    """OpenCode Zen only rewrites Anthropic-style Claude model ids."""
 
     @pytest.mark.parametrize("model,expected", [
         ("claude-sonnet-4.6", "claude-sonnet-4-6"),
-        ("glm-4.5", "glm-4-5"),
     ])
-    def test_zen_converts_dots(self, model, expected):
+    def test_zen_converts_claude_dots(self, model, expected):
         result = normalize_model_for_provider(model, "opencode-zen")
         assert result == expected
 
-    def test_zen_strips_vendor_prefix(self):
+    def test_zen_strips_vendor_prefix_for_claude(self):
         result = normalize_model_for_provider("opencode-zen/claude-sonnet-4.6", "opencode-zen")
         assert result == "claude-sonnet-4-6"
+
+    @pytest.mark.parametrize("model,expected", [
+        ("minimax-m2.5-free", "minimax-m2.5-free"),
+        ("gpt-5.4", "gpt-5.4"),
+        ("gemini-2.5-flash", "gemini-2.5-flash"),
+        ("glm-4.5", "glm-4.5"),
+    ])
+    def test_zen_preserves_non_claude_dots(self, model, expected):
+        result = normalize_model_for_provider(model, "opencode-zen")
+        assert result == expected
+
+    def test_zen_strips_vendor_prefix_without_rewriting_non_claude_model(self):
+        result = normalize_model_for_provider("opencode-zen/minimax-m2.5-free", "opencode-zen")
+        assert result == "minimax-m2.5-free"
 
 
 # ── Copilot dot preservation (regression) ──────────────────────────────
