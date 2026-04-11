@@ -559,7 +559,7 @@ def test_setup_tts_accepts_custom_piper_model_id(tmp_path, monkeypatch):
     def fake_prompt(question, default=None, password=False):
         if question == "Piper binary path":
             return "piper"
-        if question == "Piper model id (e.g. en_US-lessac-medium)":
+        if question == "Piper model id":
             return "en_US-amy-medium"
         raise AssertionError(f"Unexpected prompt call: {question}")
 
@@ -575,3 +575,37 @@ def test_setup_tts_accepts_custom_piper_model_id(tmp_path, monkeypatch):
     reloaded = load_config()
     assert reloaded["tts"]["provider"] == "piper"
     assert reloaded["tts"]["piper"]["model"] == "en_US-amy-medium"
+
+
+def test_setup_tts_can_select_local_downloaded_piper_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    local_models_dir = tmp_path / "tts" / "piper"
+    local_models_dir.mkdir(parents=True)
+    (local_models_dir / "pl_PL-meski_wg_glos-medium.onnx").write_bytes(b"fake")
+    (local_models_dir / "pl_PL-meski_wg_glos-medium.onnx.json").write_text("{}")
+    config = load_config()
+
+    def fake_prompt_choice(question, choices, default=0):
+        if question == "Select TTS provider:":
+            return choices.index("Piper (local/offline, local models, no API key)")
+        if question == "How should Hermes use Piper models?":
+            return choices.index("Local downloaded models")
+        if question == "Select local Piper model:":
+            return 0
+        raise AssertionError(f"Unexpected prompt_choice call: {question}")
+
+    monkeypatch.setattr("hermes_cli.setup.prompt_choice", fake_prompt_choice)
+    monkeypatch.setattr(
+        "hermes_cli.setup.prompt",
+        lambda question, default=None, password=False: "piper" if question == "Piper binary path" else "",
+    )
+    monkeypatch.setattr("tools.tts_tool._resolve_piper_binary", lambda cfg: "/usr/local/bin/piper")
+    monkeypatch.setattr("hermes_cli.setup._check_piper_status", lambda cfg: (True, None))
+
+    setup_tts(config)
+    save_config(config)
+
+    reloaded = load_config()
+    assert reloaded["tts"]["provider"] == "piper"
+    assert reloaded["tts"]["piper"]["model"] == "pl_PL-meski_wg_glos-medium"
+    assert reloaded["tts"]["piper"]["model_path"] == ""

@@ -1006,6 +1006,7 @@ _PIPER_LANGUAGE_PRESETS = [
 _PIPER_CUSTOM_LANGUAGE_LABEL = "Other / any Piper model"
 _PIPER_VOICE_CATALOG_URL = "https://huggingface.co/rhasspy/piper-voices"
 _PIPER_CUSTOM_MODEL_EXAMPLE = "en_US-lessac-medium"
+_PIPER_LOCAL_MODELS_LABEL = "Local downloaded models"
 
 
 def _find_piper_preset_indices(model_name: str) -> tuple[int, int]:
@@ -1015,6 +1016,33 @@ def _find_piper_preset_indices(model_name: str) -> tuple[int, int]:
             if voice_model == normalized:
                 return language_idx, voice_idx
     return 0, 0
+
+
+def _list_local_piper_models(config: Dict[str, Any]) -> list[tuple[str, str]]:
+    """Return local Piper models as (label, model_id) pairs."""
+    try:
+        from tools.tts_tool import _get_piper_config, _resolve_piper_models_dir, _parse_piper_model_name
+
+        models_dir = _resolve_piper_models_dir(_get_piper_config(config.get("tts", {})))
+    except Exception:
+        return []
+
+    if not models_dir.exists():
+        return []
+
+    local_models: list[tuple[str, str]] = []
+    for model_path in sorted(models_dir.glob("*.onnx")):
+        config_path = model_path.with_suffix(model_path.suffix + ".json")
+        if not config_path.exists():
+            continue
+        model_id = model_path.stem
+        try:
+            locale, voice, quality = _parse_piper_model_name(model_id)
+            label = f"{locale} / {voice} / {quality} (local)"
+        except ValueError:
+            label = f"{model_id} (local)"
+        local_models.append((label, model_id))
+    return local_models
 
 
 def _print_piper_binary_help(binary_path: str) -> None:
@@ -1125,15 +1153,31 @@ def _configure_piper_settings(config: dict) -> bool:
         else:
             return False
 
-    mode_choices = [
-        "Preset language and voice",
-        "Local model path (manual/custom)",
-        "Keep current Piper model settings",
-    ]
-    default_mode = 1 if str(piper_cfg.get("model_path") or "").strip() else 0
+    local_models = _list_local_piper_models(config)
+    mode_choices = ["Preset language and voice"]
+    if local_models:
+        mode_choices.append(_PIPER_LOCAL_MODELS_LABEL)
+    mode_choices.extend(
+        [
+            "Local model path (manual/custom)",
+            "Keep current Piper model settings",
+        ]
+    )
+    has_manual_model = bool(str(piper_cfg.get("model_path") or "").strip())
+    if has_manual_model:
+        default_mode = mode_choices.index("Local model path (manual/custom)")
+    elif local_models:
+        current_model = str(piper_cfg.get("model") or "").strip()
+        default_mode = mode_choices.index(_PIPER_LOCAL_MODELS_LABEL) if any(
+            model_id == current_model for _label, model_id in local_models
+        ) else 0
+    else:
+        default_mode = 0
     mode_idx = prompt_choice("How should Hermes use Piper models?", mode_choices, default_mode)
 
-    if mode_idx == 0:
+    selected_mode = mode_choices[mode_idx]
+
+    if selected_mode == "Preset language and voice":
         current_model = str(piper_cfg.get("model") or "")
         default_language_idx, default_voice_idx = _find_piper_preset_indices(current_model)
         language_choices = [language for language, _voices in _PIPER_LANGUAGE_PRESETS] + [_PIPER_CUSTOM_LANGUAGE_LABEL]
@@ -1151,7 +1195,7 @@ def _configure_piper_settings(config: dict) -> bool:
                 else _PIPER_CUSTOM_MODEL_EXAMPLE
             )
             selected_model = prompt(
-                f"Piper model id (e.g. {_PIPER_CUSTOM_MODEL_EXAMPLE})",
+                "Piper model id",
                 default_custom_model,
             ).strip()
         else:
@@ -1173,10 +1217,29 @@ def _configure_piper_settings(config: dict) -> bool:
             if not downloaded:
                 print_warning(f"Could not download Piper voice yet: {reason}")
                 print_info(f"Verify the Piper model id in the official voice catalog: {_PIPER_VOICE_CATALOG_URL}")
+                print_info("Expected format: <locale>-<voice>-<quality> (for example en_US-lessac-medium).")
                 print_info("Hermes can try again later, but Piper will not be fully ready until the model is local.")
-    elif mode_idx == 1:
+    elif selected_mode == _PIPER_LOCAL_MODELS_LABEL:
+        current_model = str(piper_cfg.get("model") or "").strip()
+        default_local_idx = 0
+        for idx, (_label, model_id) in enumerate(local_models):
+            if model_id == current_model:
+                default_local_idx = idx
+                break
+        local_choice_idx = prompt_choice(
+            "Select local Piper model:",
+            [label for label, _model_id in local_models],
+            default_local_idx,
+        )
+        selected_model = local_models[local_choice_idx][1]
+        piper_cfg["model"] = selected_model
+        piper_cfg["model_path"] = ""
+        piper_cfg["config_path"] = ""
+        print_success(f"Using local Piper model: {selected_model}")
+    elif selected_mode == "Local model path (manual/custom)":
         current_model_path = str(piper_cfg.get("model_path") or "")
         print_info("Point this to the local Piper .onnx model file, not the folder.")
+        print_info("The matching .onnx.json file should be next to it unless you set config_path manually.")
         print_info("Example: ~/.hermes/tts/piper/en_US-lessac-medium.onnx")
         piper_cfg["model_path"] = prompt("Piper model path", current_model_path)
     else:
