@@ -24,6 +24,7 @@ from hermes_cli.nous_subscription import (
     apply_nous_provider_defaults,
     get_nous_subscription_features,
 )
+from piper_catalog import PIPER_VOICE_CATALOG_URL
 from tools.tool_backend_helpers import managed_nous_tools_enabled
 from hermes_constants import get_optional_skills_dir
 
@@ -960,53 +961,427 @@ def _install_neutts_deps() -> bool:
 
 _PIPER_LANGUAGE_PRESETS = [
     (
-        "English (US)",
+        "Albanian",
         [
-            ("Lessac (medium, ~63MB)", "en_US-lessac-medium"),
+            ("Edon (medium, ~64MB)", "sq_AL-edon-medium"),
+        ],
+    ),
+    (
+        "Arabic",
+        [
+            ("Kareem (low, ~63MB)", "ar_JO-kareem-low"),
+            ("Kareem (medium, ~63MB)", "ar_JO-kareem-medium"),
+        ],
+    ),
+    (
+        "Basque",
+        [
+            ("Antton (medium, ~64MB)", "eu_ES-antton-medium"),
+            ("Maider (medium, ~64MB)", "eu_ES-maider-medium"),
+        ],
+    ),
+    (
+        "Bulgarian",
+        [
+            ("Dimitar (medium, ~63MB)", "bg_BG-dimitar-medium"),
+        ],
+    ),
+    (
+        "Catalan",
+        [
+            ("UPC Ona (medium, ~63MB)", "ca_ES-upc_ona-medium"),
+            ("UPC Ona (x_low, ~21MB)", "ca_ES-upc_ona-x_low"),
+            ("UPC Pau (x_low, ~28MB)", "ca_ES-upc_pau-x_low"),
+        ],
+    ),
+    (
+        "Chinese",
+        [
+            ("Chaowen (medium, ~63MB)", "zh_CN-chaowen-medium"),
+            ("Huayan (medium, ~63MB)", "zh_CN-huayan-medium"),
+            ("Huayan (x_low, ~21MB)", "zh_CN-huayan-x_low"),
+            ("Xiao Ya (medium, ~63MB)", "zh_CN-xiao_ya-medium"),
+        ],
+    ),
+    (
+        "Czech",
+        [
+            ("Jirka (low, ~63MB)", "cs_CZ-jirka-low"),
+            ("Jirka (medium, ~63MB)", "cs_CZ-jirka-medium"),
+        ],
+    ),
+    (
+        "Danish",
+        [
+            ("Talesyntese (medium, ~63MB)", "da_DK-talesyntese-medium"),
+        ],
+    ),
+    (
+        "Dutch (Belgium)",
+        [
+            ("Nathalie (medium, ~63MB)", "nl_BE-nathalie-medium"),
+            ("Nathalie (x_low, ~21MB)", "nl_BE-nathalie-x_low"),
+            ("Rdh (medium, ~63MB)", "nl_BE-rdh-medium"),
+            ("Rdh (x_low, ~21MB)", "nl_BE-rdh-x_low"),
+        ],
+    ),
+    (
+        "Dutch (Netherlands)",
+        [
+            ("Alex (medium, ~64MB)", "nl_NL-alex-medium"),
+            ("Mls (medium, ~77MB)", "nl_NL-mls-medium"),
+            ("Mls 5809 (low, ~63MB)", "nl_NL-mls_5809-low"),
+            ("Mls 7432 (low, ~63MB)", "nl_NL-mls_7432-low"),
+            ("Pim (medium, ~64MB)", "nl_NL-pim-medium"),
+            ("Ronnie (medium, ~63MB)", "nl_NL-ronnie-medium"),
         ],
     ),
     (
         "English (UK)",
         [
+            ("Alan (low, ~63MB)", "en_GB-alan-low"),
             ("Alan (medium, ~63MB)", "en_GB-alan-medium"),
+            ("Alba (medium, ~63MB)", "en_GB-alba-medium"),
+            ("Aru (medium, ~77MB)", "en_GB-aru-medium"),
+            ("Cori (high, ~114MB)", "en_GB-cori-high"),
+            ("Cori (medium, ~64MB)", "en_GB-cori-medium"),
+            ("Jenny Dioco (medium, ~63MB)", "en_GB-jenny_dioco-medium"),
+            ("Northern English Male (medium, ~63MB)", "en_GB-northern_english_male-medium"),
+            ("Semaine (medium, ~77MB)", "en_GB-semaine-medium"),
+            ("Southern English Female (low, ~63MB)", "en_GB-southern_english_female-low"),
+            ("Vctk (medium, ~77MB)", "en_GB-vctk-medium"),
         ],
     ),
     (
-        "Polish",
+        "English (US)",
         [
-            ("Gosia (medium, ~63MB)", "pl_PL-gosia-medium"),
+            ("Amy (low, ~63MB)", "en_US-amy-low"),
+            ("Amy (medium, ~63MB)", "en_US-amy-medium"),
+            ("Arctic (medium, ~77MB)", "en_US-arctic-medium"),
+            ("Bryce (medium, ~64MB)", "en_US-bryce-medium"),
+            ("Danny (low, ~63MB)", "en_US-danny-low"),
+            ("Hfc Female (medium, ~63MB)", "en_US-hfc_female-medium"),
+            ("Hfc Male (medium, ~63MB)", "en_US-hfc_male-medium"),
+            ("Joe (medium, ~63MB)", "en_US-joe-medium"),
+            ("John (medium, ~64MB)", "en_US-john-medium"),
+            ("Kathleen (low, ~63MB)", "en_US-kathleen-low"),
+            ("Kristin (medium, ~64MB)", "en_US-kristin-medium"),
+            ("Kusal (medium, ~63MB)", "en_US-kusal-medium"),
+            ("L2ARCTIC (medium, ~77MB)", "en_US-l2arctic-medium"),
+            ("Lessac (high, ~114MB)", "en_US-lessac-high"),
+            ("Lessac (low, ~63MB)", "en_US-lessac-low"),
+            ("Lessac (medium, ~63MB)", "en_US-lessac-medium"),
+            ("Libritts (high, ~137MB)", "en_US-libritts-high"),
+            ("Libritts R (medium, ~79MB)", "en_US-libritts_r-medium"),
+            ("Ljspeech (high, ~114MB)", "en_US-ljspeech-high"),
+            ("Ljspeech (medium, ~64MB)", "en_US-ljspeech-medium"),
+            ("Norman (medium, ~64MB)", "en_US-norman-medium"),
+            ("Reza Ibrahim (medium, ~64MB)", "en_US-reza_ibrahim-medium"),
+            ("Ryan (high, ~121MB)", "en_US-ryan-high"),
+            ("Ryan (low, ~63MB)", "en_US-ryan-low"),
+            ("Ryan (medium, ~63MB)", "en_US-ryan-medium"),
+            ("Sam (medium, ~63MB)", "en_US-sam-medium"),
         ],
     ),
     (
-        "German",
+        "Farsi",
         [
-            ("Thorsten (medium, ~63MB)", "de_DE-thorsten-medium"),
+            ("Amir (medium, ~64MB)", "fa_IR-amir-medium"),
+            ("Ganji (medium, ~64MB)", "fa_IR-ganji-medium"),
+            ("Ganji Adabi (medium, ~64MB)", "fa_IR-ganji_adabi-medium"),
+            ("Gyro (medium, ~63MB)", "fa_IR-gyro-medium"),
+            ("Reza Ibrahim (medium, ~64MB)", "fa_IR-reza_ibrahim-medium"),
+        ],
+    ),
+    (
+        "Finnish",
+        [
+            ("Harri (low, ~70MB)", "fi_FI-harri-low"),
+            ("Harri (medium, ~63MB)", "fi_FI-harri-medium"),
         ],
     ),
     (
         "French",
         [
+            ("Gilles (low, ~63MB)", "fr_FR-gilles-low"),
+            ("Mls (medium, ~77MB)", "fr_FR-mls-medium"),
+            ("Mls 1840 (low, ~63MB)", "fr_FR-mls_1840-low"),
+            ("Siwis (low, ~28MB)", "fr_FR-siwis-low"),
             ("Siwis (medium, ~63MB)", "fr_FR-siwis-medium"),
+            ("Tom (medium, ~64MB)", "fr_FR-tom-medium"),
+            ("Upmc (medium, ~77MB)", "fr_FR-upmc-medium"),
         ],
     ),
     (
-        "Spanish",
+        "Georgian",
         [
-            ("Carlos (x_low, ~28MB)", "es_ES-carlfm-x_low"),
+            ("Natia (medium, ~63MB)", "ka_GE-natia-medium"),
+        ],
+    ),
+    (
+        "German",
+        [
+            ("Eva K (x_low, ~21MB)", "de_DE-eva_k-x_low"),
+            ("Karlsson (low, ~63MB)", "de_DE-karlsson-low"),
+            ("Kerstin (low, ~63MB)", "de_DE-kerstin-low"),
+            ("Mls (medium, ~77MB)", "de_DE-mls-medium"),
+            ("Pavoque (low, ~63MB)", "de_DE-pavoque-low"),
+            ("Ramona (low, ~63MB)", "de_DE-ramona-low"),
+            ("Thorsten (high, ~114MB)", "de_DE-thorsten-high"),
+            ("Thorsten (low, ~63MB)", "de_DE-thorsten-low"),
+            ("Thorsten (medium, ~63MB)", "de_DE-thorsten-medium"),
+            ("Thorsten Emotional (medium, ~77MB)", "de_DE-thorsten_emotional-medium"),
+        ],
+    ),
+    (
+        "Greek",
+        [
+            ("Rapunzelina (low, ~63MB)", "el_GR-rapunzelina-low"),
+            ("Rapunzelina (medium, ~63MB)", "el_GR-rapunzelina-medium"),
+        ],
+    ),
+    (
+        "Hindi",
+        [
+            ("Pratham (medium, ~64MB)", "hi_IN-pratham-medium"),
+            ("Priyamvada (medium, ~64MB)", "hi_IN-priyamvada-medium"),
+            ("Rohan (medium, ~63MB)", "hi_IN-rohan-medium"),
+        ],
+    ),
+    (
+        "Hungarian",
+        [
+            ("Anna (medium, ~63MB)", "hu_HU-anna-medium"),
+            ("Berta (medium, ~63MB)", "hu_HU-berta-medium"),
+            ("Imre (medium, ~63MB)", "hu_HU-imre-medium"),
+        ],
+    ),
+    (
+        "Icelandic",
+        [
+            ("Bui (medium, ~76MB)", "is_IS-bui-medium"),
+            ("Salka (medium, ~76MB)", "is_IS-salka-medium"),
+            ("Steinn (medium, ~76MB)", "is_IS-steinn-medium"),
+            ("Ugla (medium, ~76MB)", "is_IS-ugla-medium"),
+        ],
+    ),
+    (
+        "Indonesian",
+        [
+            ("News Tts (medium, ~63MB)", "id_ID-news_tts-medium"),
         ],
     ),
     (
         "Italian",
         [
+            ("Paola (medium, ~64MB)", "it_IT-paola-medium"),
             ("Riccardo (x_low, ~28MB)", "it_IT-riccardo-x_low"),
+        ],
+    ),
+    (
+        "Kazakh",
+        [
+            ("Iseke (x_low, ~28MB)", "kk_KZ-iseke-x_low"),
+            ("Issai (high, ~128MB)", "kk_KZ-issai-high"),
+            ("Raya (x_low, ~28MB)", "kk_KZ-raya-x_low"),
+        ],
+    ),
+    (
+        "Kurmanji Kurdish",
+        [
+            ("Berfin Renas (medium, ~77MB)", "ku_TR-berfin_renas-medium"),
+        ],
+    ),
+    (
+        "Latvian",
+        [
+            ("Aivars (medium, ~64MB)", "lv_LV-aivars-medium"),
+        ],
+    ),
+    (
+        "Luxembourgish",
+        [
+            ("Marylux (medium, ~63MB)", "lb_LU-marylux-medium"),
+        ],
+    ),
+    (
+        "Malayalam",
+        [
+            ("Arjun (medium, ~63MB)", "ml_IN-arjun-medium"),
+            ("Meera (medium, ~63MB)", "ml_IN-meera-medium"),
+        ],
+    ),
+    (
+        "Nepali",
+        [
+            ("Chitwan (medium, ~63MB)", "ne_NP-chitwan-medium"),
+            ("Google (medium, ~77MB)", "ne_NP-google-medium"),
+            ("Google (x_low, ~28MB)", "ne_NP-google-x_low"),
+        ],
+    ),
+    (
+        "Norwegian",
+        [
+            ("Nvcc (medium, ~77MB)", "no_NO-nvcc-medium"),
+            ("Talesyntese (medium, ~63MB)", "no_NO-talesyntese-medium"),
+        ],
+    ),
+    (
+        "Polish",
+        [
+            ("Bass (high, ~114MB)", "pl_PL-bass-high"),
+            ("Darkman (medium, ~63MB)", "pl_PL-darkman-medium"),
+            ("Gosia (medium, ~63MB)", "pl_PL-gosia-medium"),
+            ("Mc Speech (medium, ~63MB)", "pl_PL-mc_speech-medium"),
+            ("Mls 6892 (low, ~63MB)", "pl_PL-mls_6892-low"),
+        ],
+    ),
+    (
+        "Portuguese (Brazil)",
+        [
+            ("Cadu (medium, ~63MB)", "pt_BR-cadu-medium"),
+            ("Edresson (low, ~63MB)", "pt_BR-edresson-low"),
+            ("Faber (medium, ~63MB)", "pt_BR-faber-medium"),
+            ("Jeff (medium, ~63MB)", "pt_BR-jeff-medium"),
+        ],
+    ),
+    (
+        "Portuguese (Portugal)",
+        [
+            ("Tugão (medium, ~63MB)", "pt_PT-tugão-medium"),
+        ],
+    ),
+    (
+        "Romanian",
+        [
+            ("Mihai (medium, ~63MB)", "ro_RO-mihai-medium"),
+        ],
+    ),
+    (
+        "Russian",
+        [
+            ("Denis (medium, ~63MB)", "ru_RU-denis-medium"),
+            ("Dmitri (medium, ~63MB)", "ru_RU-dmitri-medium"),
+            ("Irina (medium, ~63MB)", "ru_RU-irina-medium"),
+            ("Ruslan (medium, ~63MB)", "ru_RU-ruslan-medium"),
+        ],
+    ),
+    (
+        "Serbian",
+        [
+            ("Serbski Institut (medium, ~77MB)", "sr_RS-serbski_institut-medium"),
+        ],
+    ),
+    (
+        "Slovak",
+        [
+            ("Lili (medium, ~63MB)", "sk_SK-lili-medium"),
+        ],
+    ),
+    (
+        "Slovenian",
+        [
+            ("Artur (medium, ~63MB)", "sl_SI-artur-medium"),
+        ],
+    ),
+    (
+        "Spanish (Argentina)",
+        [
+            ("Daniela (high, ~114MB)", "es_AR-daniela-high"),
+        ],
+    ),
+    (
+        "Spanish (Mexico)",
+        [
+            ("Ald (medium, ~63MB)", "es_MX-ald-medium"),
+            ("Claude (high, ~63MB)", "es_MX-claude-high"),
+        ],
+    ),
+    (
+        "Spanish (Spain)",
+        [
+            ("Carlfm (x_low, ~28MB)", "es_ES-carlfm-x_low"),
+            ("Davefx (medium, ~63MB)", "es_ES-davefx-medium"),
+            ("Mls 10246 (low, ~63MB)", "es_ES-mls_10246-low"),
+            ("Mls 9972 (low, ~63MB)", "es_ES-mls_9972-low"),
+            ("Sharvard (medium, ~77MB)", "es_ES-sharvard-medium"),
+        ],
+    ),
+    (
+        "Swahili",
+        [
+            ("Lanfrica (medium, ~63MB)", "sw_CD-lanfrica-medium"),
+        ],
+    ),
+    (
+        "Swedish",
+        [
+            ("Alma (medium, ~63MB)", "sv_SE-alma-medium"),
+            ("Lisa (medium, ~64MB)", "sv_SE-lisa-medium"),
+            ("NST (medium, ~63MB)", "sv_SE-nst-medium"),
+        ],
+    ),
+    (
+        "Telugu",
+        [
+            ("Maya (medium, ~63MB)", "te_IN-maya-medium"),
+            ("Padmavathi (medium, ~64MB)", "te_IN-padmavathi-medium"),
+            ("Venkatesh (medium, ~64MB)", "te_IN-venkatesh-medium"),
+        ],
+    ),
+    (
+        "Turkish",
+        [
+            ("DFKI (medium, ~63MB)", "tr_TR-dfki-medium"),
+        ],
+    ),
+    (
+        "Ukrainian",
+        [
+            ("Lada (x_low, ~21MB)", "uk_UA-lada-x_low"),
+            ("Ukrainian Tts (medium, ~77MB)", "uk_UA-ukrainian_tts-medium"),
+        ],
+    ),
+    (
+        "Urdu",
+        [
+            ("Fasih (medium, ~64MB)", "ur_PK-fasih-medium"),
+        ],
+    ),
+    (
+        "Vietnamese",
+        [
+            ("25HOURS Single (low, ~63MB)", "vi_VN-25hours_single-low"),
+            ("VAIS1000 (medium, ~63MB)", "vi_VN-vais1000-medium"),
+            ("Vivos (x_low, ~28MB)", "vi_VN-vivos-x_low"),
+        ],
+    ),
+    (
+        "Welsh",
+        [
+            ("Bu Tts (medium, ~77MB)", "cy_GB-bu_tts-medium"),
+            ("Gwryw Gogleddol (medium, ~64MB)", "cy_GB-gwryw_gogleddol-medium"),
         ],
     ),
 ]
 
 _PIPER_CUSTOM_LANGUAGE_LABEL = "Other / any Piper model"
-_PIPER_VOICE_CATALOG_URL = "https://huggingface.co/rhasspy/piper-voices"
+_PIPER_MORE_LANGUAGES_LABEL = "More languages"
 _PIPER_CUSTOM_MODEL_EXAMPLE = "en_US-lessac-medium"
 _PIPER_LOCAL_MODELS_LABEL = "Local downloaded models"
+_PIPER_KEEP_CURRENT_LABEL = "Keep current Piper settings"
+_PIPER_PRIMARY_LANGUAGE_LABELS = [
+    "English (US)",
+    "English (UK)",
+    "Polish",
+    "German",
+    "French",
+    "Spanish (Spain)",
+    "Italian",
+    "Portuguese (Brazil)",
+    "Ukrainian",
+]
+_PIPER_LANGUAGE_PRESET_MAP = dict(_PIPER_LANGUAGE_PRESETS)
 
 
 def _find_piper_preset_indices(model_name: str) -> tuple[int, int]:
@@ -1016,6 +1391,13 @@ def _find_piper_preset_indices(model_name: str) -> tuple[int, int]:
             if voice_model == normalized:
                 return language_idx, voice_idx
     return 0, 0
+
+
+def _get_piper_language_choice_groups() -> tuple[list[str], list[str]]:
+    primary = [label for label in _PIPER_PRIMARY_LANGUAGE_LABELS if label in _PIPER_LANGUAGE_PRESET_MAP]
+    primary_set = set(primary)
+    more = [label for label, _voices in _PIPER_LANGUAGE_PRESETS if label not in primary_set]
+    return primary, more
 
 
 def _list_local_piper_models(config: Dict[str, Any]) -> list[tuple[str, str]]:
@@ -1120,6 +1502,32 @@ def _check_piper_status(config: Dict[str, Any]) -> tuple[bool, Optional[str]]:
         return False, str(exc)
 
 
+def _ensure_piper_binary_ready(piper_cfg: dict, *, prompt_for_path: bool) -> bool:
+    if prompt_for_path:
+        piper_cfg["binary_path"] = prompt("Piper binary path", str(piper_cfg.get("binary_path") or "piper"))
+
+    try:
+        from tools.tts_tool import _resolve_piper_binary
+
+        _resolve_piper_binary(piper_cfg)
+        return True
+    except FileNotFoundError:
+        print()
+        _print_piper_binary_help(str(piper_cfg.get("binary_path") or "piper"))
+        print()
+        if prompt_yes_no("Install Piper CLI into the Hermes environment now?", True):
+            if not _install_piper_cli():
+                return False
+            try:
+                _resolve_piper_binary(piper_cfg)
+                return True
+            except FileNotFoundError:
+                print_warning("Piper CLI still is not available after installation.")
+                print_info("Set an explicit Piper binary path or re-run setup after activating the updated environment.")
+                return False
+        return False
+
+
 def _configure_piper_settings(config: dict) -> bool:
     """Interactive Piper configuration flow."""
     tts_cfg = config.setdefault("tts", {})
@@ -1128,66 +1536,81 @@ def _configure_piper_settings(config: dict) -> bool:
     print()
     print_info("Piper is a local/offline TTS provider with local voice models.")
     print_info("Install the Piper CLI first, then let Hermes manage the voice model.")
-    print_info("Voice models are local assets and usually take tens to hundreds of MB.")
+    print_info("Voice models are local assets and average around ~100MB, with lighter voices around ~25-70MB and some higher-quality ones around ~130MB.")
     print()
 
-    piper_cfg["binary_path"] = prompt("Piper binary path", str(piper_cfg.get("binary_path") or "piper"))
-
-    try:
-        from tools.tts_tool import _resolve_piper_binary
-
-        _resolve_piper_binary(piper_cfg)
-    except FileNotFoundError:
-        print()
-        _print_piper_binary_help(piper_cfg["binary_path"])
-        print()
-        if prompt_yes_no("Install Piper CLI into the Hermes environment now?", True):
-            if not _install_piper_cli():
-                return False
-            try:
-                _resolve_piper_binary(piper_cfg)
-            except FileNotFoundError:
-                print_warning("Piper CLI still is not available after installation.")
-                print_info("Set an explicit Piper binary path or re-run setup after activating the updated environment.")
-                return False
-        else:
+    has_existing_model = bool(str(piper_cfg.get("model") or "").strip() or str(piper_cfg.get("model_path") or "").strip())
+    binary_ready = False
+    if has_existing_model:
+        binary_ready = _ensure_piper_binary_ready(piper_cfg, prompt_for_path=False)
+    if not binary_ready:
+        if not _ensure_piper_binary_ready(piper_cfg, prompt_for_path=True):
             return False
 
     local_models = _list_local_piper_models(config)
-    mode_choices = ["Preset language and voice"]
-    if local_models:
-        mode_choices.append(_PIPER_LOCAL_MODELS_LABEL)
-    mode_choices.extend(
-        [
-            "Local model path (manual/custom)",
-            "Keep current Piper model settings",
-        ]
-    )
-    has_manual_model = bool(str(piper_cfg.get("model_path") or "").strip())
-    if has_manual_model:
-        default_mode = mode_choices.index("Local model path (manual/custom)")
-    elif local_models:
+    while True:
+        mode_choices = ["Preset language and voice"]
+        if local_models:
+            mode_choices.append(_PIPER_LOCAL_MODELS_LABEL)
+        mode_choices.extend(
+            [
+                "Local model path (manual/custom)",
+                "Advanced settings",
+                _PIPER_KEEP_CURRENT_LABEL,
+            ]
+        )
+        has_manual_model = bool(str(piper_cfg.get("model_path") or "").strip())
         current_model = str(piper_cfg.get("model") or "").strip()
-        default_mode = mode_choices.index(_PIPER_LOCAL_MODELS_LABEL) if any(
-            model_id == current_model for _label, model_id in local_models
-        ) else 0
-    else:
-        default_mode = 0
-    mode_idx = prompt_choice("How should Hermes use Piper models?", mode_choices, default_mode)
+        if has_manual_model:
+            default_mode = mode_choices.index("Local model path (manual/custom)")
+        elif local_models and any(model_id == current_model for _label, model_id in local_models):
+            default_mode = mode_choices.index(_PIPER_LOCAL_MODELS_LABEL)
+        elif has_existing_model:
+            default_mode = mode_choices.index(_PIPER_KEEP_CURRENT_LABEL)
+        else:
+            default_mode = 0
+        mode_idx = prompt_choice("How should Hermes use Piper models?", mode_choices, default_mode)
+        selected_mode = mode_choices[mode_idx]
 
-    selected_mode = mode_choices[mode_idx]
+        if selected_mode == "Advanced settings":
+            print_info("Advanced Piper settings are for binary and manual path changes.")
+            piper_cfg["binary_path"] = prompt("Piper binary path", str(piper_cfg.get("binary_path") or "piper"))
+            if not _ensure_piper_binary_ready(piper_cfg, prompt_for_path=False):
+                return False
+            continue
+        break
 
     if selected_mode == "Preset language and voice":
         current_model = str(piper_cfg.get("model") or "")
         default_language_idx, default_voice_idx = _find_piper_preset_indices(current_model)
-        language_choices = [language for language, _voices in _PIPER_LANGUAGE_PRESETS] + [_PIPER_CUSTOM_LANGUAGE_LABEL]
+        current_language_label = _PIPER_LANGUAGE_PRESETS[default_language_idx][0]
+        primary_language_choices, more_language_choices = _get_piper_language_choice_groups()
+        language_choices = list(primary_language_choices)
+        if more_language_choices:
+            language_choices.append(_PIPER_MORE_LANGUAGES_LABEL)
+        language_choices.append(_PIPER_CUSTOM_LANGUAGE_LABEL)
+        if current_language_label in primary_language_choices:
+            language_default_idx = language_choices.index(current_language_label)
+        elif current_language_label in more_language_choices:
+            language_default_idx = language_choices.index(_PIPER_MORE_LANGUAGES_LABEL)
+        else:
+            language_default_idx = language_choices.index(_PIPER_CUSTOM_LANGUAGE_LABEL)
         language_idx = prompt_choice(
             "Select Piper language:",
             language_choices,
-            default_language_idx,
+            language_default_idx,
         )
-        if language_idx == len(_PIPER_LANGUAGE_PRESETS):
-            print_info(f"Browse available Piper voices/models: {_PIPER_VOICE_CATALOG_URL}")
+        selected_language_label = language_choices[language_idx]
+        if selected_language_label == _PIPER_MORE_LANGUAGES_LABEL:
+            more_default_idx = more_language_choices.index(current_language_label) if current_language_label in more_language_choices else 0
+            more_language_idx = prompt_choice(
+                "Select Piper language (more):",
+                more_language_choices,
+                more_default_idx,
+            )
+            selected_language_label = more_language_choices[more_language_idx]
+        if selected_language_label == _PIPER_CUSTOM_LANGUAGE_LABEL:
+            print_info(f"Browse available Piper voices/models: {PIPER_VOICE_CATALOG_URL}")
             current_model_value = str(piper_cfg.get("model") or "").strip()
             default_custom_model = (
                 current_model_value
@@ -1199,11 +1622,11 @@ def _configure_piper_settings(config: dict) -> bool:
                 default_custom_model,
             ).strip()
         else:
-            language_label, voice_presets = _PIPER_LANGUAGE_PRESETS[language_idx]
+            voice_presets = _PIPER_LANGUAGE_PRESET_MAP[selected_language_label]
             voice_idx = prompt_choice(
-                f"Select Piper voice for {language_label}:",
+                f"Select Piper voice for {selected_language_label}:",
                 [label for label, _model in voice_presets],
-                default_voice_idx if language_idx == default_language_idx else 0,
+                default_voice_idx if selected_language_label == current_language_label else 0,
             )
             selected_model = voice_presets[voice_idx][1]
         piper_cfg["model"] = selected_model
@@ -1290,7 +1713,7 @@ def _setup_tts_provider(config: dict):
             "MiniMax TTS (high quality with voice cloning, needs API key)",
             "Mistral Voxtral TTS (multilingual, native Opus, needs API key)",
             "NeuTTS (local on-device, free, ~300MB model download)",
-            "Piper (local/offline, local models, no API key)",
+            "Piper (local/offline, free, ~100MB voice models, no API key)",
         ]
     )
     providers.extend(["edge", "elevenlabs", "openai", "minimax", "mistral", "neutts", "piper"])

@@ -42,10 +42,11 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import Callable, Dict, Any, Optional
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 logger = logging.getLogger(__name__)
 from hermes_constants import display_hermes_home, get_hermes_home
+from piper_catalog import PIPER_VOICE_CATALOG_REF
 from tools.managed_tool_gateway import resolve_managed_tool_gateway
 from tools.tool_backend_helpers import managed_nous_tools_enabled, resolve_openai_audio_api_key
 
@@ -652,10 +653,10 @@ def _build_piper_voice_urls(model_name: str) -> tuple[str, str]:
     locale, voice, quality = _parse_piper_model_name(model_name)
     language = locale.split("_", 1)[0].lower()
     base = (
-        f"https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/"
-        f"{language}/{locale}/{voice}/{quality}"
+        f"https://huggingface.co/rhasspy/piper-voices/resolve/{PIPER_VOICE_CATALOG_REF}/"
+        f"{quote(language)}/{quote(locale)}/{quote(voice)}/{quote(quality)}"
     )
-    filename = f"{model_name}.onnx"
+    filename = quote(f"{model_name}.onnx")
     return (
         f"{base}/{filename}?download=true",
         f"{base}/{filename}.json?download=true",

@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+from piper_catalog import PIPER_VOICE_CATALOG_REF
 from tools import tts_tool
 
 
@@ -147,6 +148,17 @@ def test_generate_piper_uses_native_cli_speaker_flag(tmp_path, monkeypatch):
     assert "--speaker" in captured["cmd"]
     assert "2" in captured["cmd"]
     assert captured["input"] == "hello\n"
+
+
+def test_build_piper_voice_urls_percent_encodes_unicode_model_names():
+    model_url, config_url = tts_tool._build_piper_voice_urls("pt_PT-tugão-medium")
+
+    assert f"/resolve/{PIPER_VOICE_CATALOG_REF}/" in model_url
+    assert f"/resolve/{PIPER_VOICE_CATALOG_REF}/" in config_url
+    assert "tug%C3%A3o" in model_url
+    assert "tug%C3%A3o" in config_url
+    assert model_url.endswith("pt_PT-tug%C3%A3o-medium.onnx?download=true")
+    assert config_url.endswith("pt_PT-tug%C3%A3o-medium.onnx.json?download=true")
 
 
 def test_text_to_speech_tool_uses_piper_and_converts_for_telegram(tmp_path, monkeypatch):
