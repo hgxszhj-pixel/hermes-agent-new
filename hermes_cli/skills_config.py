@@ -33,6 +33,7 @@ PLATFORMS = {
     "wecom": "💬 WeCom",
     "weixin": "💬 Weixin",
     "webhook": "🔗 Webhook",
+    "livekit": "🎙️ LiveKit",
 }
 
 # ─── Config Helpers ───────────────────────────────────────────────────────────
