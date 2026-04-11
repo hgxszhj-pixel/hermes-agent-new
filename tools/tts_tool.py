@@ -932,6 +932,17 @@ def check_tts_requirements() -> bool:
     Returns:
         bool: True if at least one provider can work.
     """
+    tts_config = _load_tts_config()
+    if _get_provider(tts_config) == "piper":
+        try:
+            piper_config = _get_piper_config(tts_config)
+            _resolve_piper_binary(piper_config)
+            model_path = str(piper_config.get("model_path") or "").strip()
+            if model_path:
+                return Path(model_path).expanduser().exists()
+            return bool(_resolve_piper_model_name(piper_config))
+        except Exception:
+            return False
     try:
         _import_edge_tts()
         return True
@@ -959,17 +970,6 @@ def check_tts_requirements() -> bool:
         pass
     if _check_neutts_available():
         return True
-    tts_config = _load_tts_config()
-    if _get_provider(tts_config) == "piper":
-        try:
-            piper_config = _get_piper_config(tts_config)
-            _resolve_piper_binary(piper_config)
-            model_path = str(piper_config.get("model_path") or "").strip()
-            if model_path:
-                return Path(model_path).expanduser().exists()
-            return bool(_resolve_piper_model_name(piper_config))
-        except Exception:
-            return False
     return False
 
 

@@ -38,6 +38,22 @@ def test_check_tts_requirements_rejects_piper_without_binary(monkeypatch):
     assert tts_tool.check_tts_requirements() is False
 
 
+def test_check_tts_requirements_prefers_configured_piper_over_edge(monkeypatch):
+    monkeypatch.setattr(
+        tts_tool,
+        "_load_tts_config",
+        lambda: {"provider": "piper", "piper": {"binary_path": "missing", "model": "pl_PL-gosia-medium"}},
+    )
+    monkeypatch.setattr(tts_tool, "_import_edge_tts", lambda: object())
+    monkeypatch.setattr(
+        tts_tool,
+        "_resolve_piper_binary",
+        lambda cfg: (_ for _ in ()).throw(FileNotFoundError("Piper binary not found: missing")),
+    )
+
+    assert tts_tool.check_tts_requirements() is False
+
+
 def test_generate_piper_uses_json_input_when_speaker_is_set(tmp_path, monkeypatch):
     wav_path = tmp_path / "sample.wav"
     captured = {}
