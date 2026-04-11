@@ -559,16 +559,19 @@ class TestModelsEndpoint:
         assert "openrouter/google/gemma-4-26b-a4b-it" in public_model_ids
         assert all(not model_id.startswith("anthropic/") for model_id in public_model_ids)
 
-    def test_resolve_request_model_rejects_inactive_provider_model_from_unserved_catalog(self, adapter):
-        with patch.object(
+    def test_resolve_request_model_rejects_provider_model_not_in_bounded_served_set(self, adapter):
+        with patch(
+            "gateway.platforms.api_server._get_served_model_ids",
+            return_value=["copilot/gpt-5.4"],
+        ), patch.object(
             adapter,
             "_get_served_model_records",
             return_value=[
                 {
-                    "public_model_id": "copilot/gpt-5.4",
-                    "provider": "copilot",
-                    "agent_model": "gpt-5.4",
-                    "runtime_kwargs": {"provider": "copilot"},
+                    "public_model_id": "anthropic/claude-sonnet-4-5-20250929",
+                    "provider": "anthropic",
+                    "agent_model": "claude-sonnet-4-5-20250929",
+                    "runtime_kwargs": {"provider": "anthropic"},
                 }
             ],
             create=True,
@@ -584,7 +587,10 @@ class TestModelsEndpoint:
             "api_mode": "codex_responses",
         }
 
-        with patch.object(
+        with patch(
+            "gateway.platforms.api_server._get_served_model_ids",
+            return_value=["copilot/gpt-5.4"],
+        ), patch.object(
             adapter,
             "_get_served_model_records",
             return_value=[

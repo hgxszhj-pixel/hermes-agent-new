@@ -704,6 +704,10 @@ class APIServerAdapter(BasePlatformAdapter):
                 "agent_runtime_kwargs": runtime_kwargs,
             }
 
+        served_model_ids = set(_get_served_model_ids())
+        if requested not in served_model_ids:
+            raise ValueError(f"Unknown or inactive model '{requested}' for this Hermes API server.")
+
         record_by_public_id = {
             record["public_model_id"]: record for record in self._get_served_model_records()
         }
