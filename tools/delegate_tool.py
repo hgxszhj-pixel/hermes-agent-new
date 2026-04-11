@@ -675,8 +675,8 @@ def _isolate_agent_state(agent) -> dict:
     }
 
 
-def _run_in_background(
-    session_id: str,
+def _execute_delegation(
+    target_session_id: Optional[str],
     goal: Optional[str],
     context: Optional[str],
     toolsets: Optional[List[str]],
@@ -685,15 +685,18 @@ def _run_in_background(
     acp_command: Optional[str],
     acp_args: Optional[List[str]],
     isolated_state: dict,
-) -> None:
-    """Execute full delegation in a background thread and save result to file.
+    stop_event: Optional[threading.Event] = None,
+) -> dict:
+    """Shared delegation pipeline used by both sync and background paths.
 
-    This function runs in a detached thread. It receives an isolated state
-    snapshot (not the live parent_agent) to ensure thread safety. All mutable
-    shared state is captured at thread-spawn time and used read-only.
+    Returns a result dict directly when target_session_id is None (sync path),
+    or saves to file when target_session_id is set (background path).
+
+    The stop_event parameter (used only in background threads) is checked at
+    logical iteration boundaries. If set, the function saves a partial result
+    with {"error": "stopped_by_parent", "partial_results": ...} and returns.
     """
     import model_tools as _model_tools
-    _parent_tool_names = list(_model_tools._last_resolved_tool_names)
 
     # Reconstruct a lightweight agent-like object from the snapshot
     class _IsolatedAgent:
@@ -706,13 +709,15 @@ def _run_in_background(
 
     # Depth limit check
     if parent_agent._delegate_depth >= MAX_DEPTH:
-        _save_background_result(session_id, {
+        result = {
             "error": (
                 f"Delegation depth limit reached ({MAX_DEPTH}). "
                 "Subagents cannot spawn further subagents."
             )
-        })
-        return
+        }
+        if target_session_id:
+            _save_background_result(target_session_id, result)
+        return result
 
     # Load config
     cfg = _load_config()
@@ -723,8 +728,17 @@ def _run_in_background(
     try:
         creds = _resolve_delegation_credentials(cfg, parent_agent)
     except ValueError as exc:
-        _save_background_result(session_id, {"error": str(exc)})
-        return
+        result = {"error": str(exc)}
+        if target_session_id:
+            _save_background_result(target_session_id, result)
+        return result
+
+    # Check stop signal before proceeding
+    if stop_event is not None and stop_event.is_set():
+        result = {"error": "stopped_by_parent", "partial_results": []}
+        if target_session_id:
+            _save_background_result(target_session_id, result)
+        return result
 
     # Normalize to task list
     if tasks and isinstance(tasks, list):
@@ -732,18 +746,31 @@ def _run_in_background(
     elif goal and isinstance(goal, str) and goal.strip():
         task_list = [{"goal": goal, "context": context, "toolsets": toolsets}]
     else:
-        _save_background_result(session_id, {"error": "Provide either 'goal' (single task) or 'tasks' (batch)."})
-        return
+        result = {"error": "Provide either 'goal' (single task) or 'tasks' (batch)."}
+        if target_session_id:
+            _save_background_result(target_session_id, result)
+        return result
 
     if not task_list:
-        _save_background_result(session_id, {"error": "No tasks provided."})
-        return
+        result = {"error": "No tasks provided."}
+        if target_session_id:
+            _save_background_result(target_session_id, result)
+        return result
 
     # Validate each task has a goal
     for i, task in enumerate(task_list):
         if not task.get("goal", "").strip():
-            _save_background_result(session_id, {"error": f"Task {i} is missing a 'goal'."})
-            return
+            result = {"error": f"Task {i} is missing a 'goal'."}
+            if target_session_id:
+                _save_background_result(target_session_id, result)
+            return result
+
+    # Check stop signal after credential resolution
+    if stop_event is not None and stop_event.is_set():
+        result = {"error": "stopped_by_parent", "partial_results": []}
+        if target_session_id:
+            _save_background_result(target_session_id, result)
+        return result
 
     overall_start = time.monotonic()
     results = []
@@ -773,10 +800,24 @@ def _run_in_background(
         # Authoritative restore: reset global to parent's tool names after all children built
         _model_tools._last_resolved_tool_names = _parent_tool_names
 
+    # Check stop signal after child building
+    if stop_event is not None and stop_event.is_set():
+        result = {"error": "stopped_by_parent", "partial_results": []}
+        if target_session_id:
+            _save_background_result(target_session_id, result)
+        return result
+
     if n_tasks == 1:
         _i, _t, child = children[0]
         result = _run_single_child(0, _t["goal"], child, parent_agent)
         results.append(result)
+
+        # Check stop signal after single child completes
+        if stop_event is not None and stop_event.is_set():
+            result = {"error": "stopped_by_parent", "partial_results": results}
+            if target_session_id:
+                _save_background_result(target_session_id, result)
+            return result
     else:
         completed_count = 0
         spinner_ref = getattr(parent_agent, '_delegate_spinner', None)
@@ -794,6 +835,15 @@ def _run_in_background(
                 futures[future] = i
 
             for future in as_completed(futures):
+                # Check stop signal at each task completion
+                if stop_event is not None and stop_event.is_set():
+                    # Collect partial results from already-completed futures
+                    partial = [r for r in results if r is not None]
+                    result = {"error": "stopped_by_parent", "partial_results": partial}
+                    if target_session_id:
+                        _save_background_result(target_session_id, result)
+                    return result
+
                 try:
                     entry = future.result()
                 except Exception as exc:
@@ -847,10 +897,50 @@ def _run_in_background(
 
     total_duration = round(time.monotonic() - overall_start, 2)
 
-    _save_background_result(session_id, {
+    result_data = {
         "results": results,
         "total_duration_seconds": total_duration,
-    })
+    }
+
+    if target_session_id:
+        _save_background_result(target_session_id, result_data)
+
+    return result_data
+
+
+def _run_in_background(
+    session_id: str,
+    goal: Optional[str],
+    context: Optional[str],
+    toolsets: Optional[List[str]],
+    tasks: Optional[List[Dict[str, Any]]],
+    max_iterations: Optional[int],
+    acp_command: Optional[str],
+    acp_args: Optional[List[str]],
+    isolated_state: dict,
+    stop_event: Optional[threading.Event] = None,
+) -> None:
+    """Execute full delegation in a background thread and save result to file.
+
+    This function runs in a detached thread. It receives an isolated state
+    snapshot (not the live parent_agent) to ensure thread safety. All mutable
+    shared state is captured at thread-spawn time and used read-only.
+
+    The stop_event (when provided) is checked at logical iteration boundaries.
+    If set, the thread saves a partial result and exits without completing.
+    """
+    _execute_delegation(
+        target_session_id=session_id,
+        goal=goal,
+        context=context,
+        toolsets=toolsets,
+        tasks=tasks,
+        max_iterations=max_iterations,
+        acp_command=acp_command,
+        acp_args=acp_args,
+        isolated_state=isolated_state,
+        stop_event=stop_event,
+    )
 
 
 # Alias for backwards compatibility
@@ -879,7 +969,7 @@ def delegate_task(
     Non-blocking mode (background=True):
       - Returns immediately with a session_id
       - Subagent runs in a background thread
-      - Results saved to ~/.hermes/delegation_results/<session_id>.json
+      - Results saved to ~/.hermes/background_results/<session_id>.json
       - Retrieve results with session_id parameter
 
     Retrieve background results:
@@ -905,11 +995,13 @@ def delegate_task(
     if background:
         bg_session_id = uuid.uuid4().hex  # 32 hex characters
         isolated_state = _isolate_agent_state(parent_agent)
+        stop_event = threading.Event()
         thread = threading.Thread(
             target=_run_in_background,
             args=(
                 bg_session_id, goal, context, toolsets, tasks,
                 max_iterations, acp_command, acp_args, isolated_state,
+                stop_event,
             ),
             daemon=True,
         )
@@ -920,169 +1012,20 @@ def delegate_task(
             "message": "Delegation started in background. Use session_id to retrieve results.",
         })
 
-    # Blocking path: do all validation and credential resolution on main thread
-    # before building any children.
-
-    # Depth limit
-    depth = getattr(parent_agent, '_delegate_depth', 0)
-    if depth >= MAX_DEPTH:
-        return json.dumps({
-            "error": (
-                f"Delegation depth limit reached ({MAX_DEPTH}). "
-                "Subagents cannot spawn further subagents."
-            )
-        })
-
-    # Load config
-    cfg = _load_config()
-    default_max_iter = cfg.get("max_iterations", DEFAULT_MAX_ITERATIONS)
-    effective_max_iter = max_iterations or default_max_iter
-
-    # Resolve delegation credentials (provider:model pair).
-    # When delegation.provider is configured, this resolves the full credential
-    # bundle (base_url, api_key, api_mode) via the same runtime provider system
-    # used by CLI/gateway startup.  When unconfigured, returns None values so
-    # children inherit from the parent.
-    try:
-        creds = _resolve_delegation_credentials(cfg, parent_agent)
-    except ValueError as exc:
-        return tool_error(str(exc))
-
-    # Normalize to task list
-    if tasks and isinstance(tasks, list):
-        task_list = tasks[:MAX_CONCURRENT_CHILDREN]
-    elif goal and isinstance(goal, str) and goal.strip():
-        task_list = [{"goal": goal, "context": context, "toolsets": toolsets}]
-    else:
-        return tool_error("Provide either 'goal' (single task) or 'tasks' (batch).")
-
-    if not task_list:
-        return tool_error("No tasks provided.")
-
-    # Validate each task has a goal
-    for i, task in enumerate(task_list):
-        if not task.get("goal", "").strip():
-            return tool_error(f"Task {i} is missing a 'goal'.")
-
-    overall_start = time.monotonic()
-    results = []
-
-    n_tasks = len(task_list)
-    # Track goal labels for progress display (truncated for readability)
-    task_labels = [t["goal"][:40] for t in task_list]
-
-    # Save parent tool names BEFORE any child construction mutates the global.
-    # _build_child_agent() calls AIAgent() which calls get_tool_definitions(),
-    # which overwrites model_tools._last_resolved_tool_names with child's toolset.
-    import model_tools as _model_tools
-    _parent_tool_names = list(_model_tools._last_resolved_tool_names)
-
-    # Build all child agents on the main thread (thread-safe construction)
-    # Wrapped in try/finally so the global is always restored even if a
-    # child build raises (otherwise _last_resolved_tool_names stays corrupted).
-    children = []
-    try:
-        for i, t in enumerate(task_list):
-            child = _build_child_agent(
-                task_index=i, goal=t["goal"], context=t.get("context"),
-                toolsets=t.get("toolsets") or toolsets, model=creds["model"],
-                max_iterations=effective_max_iter, parent_agent=parent_agent,
-                override_provider=creds["provider"], override_base_url=creds["base_url"],
-                override_api_key=creds["api_key"],
-                override_api_mode=creds["api_mode"],
-                override_acp_command=t.get("acp_command") or acp_command,
-                override_acp_args=t.get("acp_args") or acp_args,
-            )
-            # Override with correct parent tool names (before child construction mutated global)
-            child._delegate_saved_tool_names = _parent_tool_names
-            children.append((i, t, child))
-    finally:
-        # Authoritative restore: reset global to parent's tool names after all children built
-        _model_tools._last_resolved_tool_names = _parent_tool_names
-
-    if n_tasks == 1:
-        # Single task -- run directly (no thread pool overhead)
-        _i, _t, child = children[0]
-        result = _run_single_child(0, _t["goal"], child, parent_agent)
-        results.append(result)
-    else:
-        # Batch -- run in parallel with per-task progress lines
-        completed_count = 0
-        spinner_ref = getattr(parent_agent, '_delegate_spinner', None)
-
-        with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_CHILDREN) as executor:
-            futures = {}
-            for i, t, child in children:
-                future = executor.submit(
-                    _run_single_child,
-                    task_index=i,
-                    goal=t["goal"],
-                    child=child,
-                    parent_agent=parent_agent,
-                )
-                futures[future] = i
-
-            for future in as_completed(futures):
-                try:
-                    entry = future.result()
-                except Exception as exc:
-                    idx = futures[future]
-                    entry = {
-                        "task_index": idx,
-                        "status": "error",
-                        "summary": None,
-                        "error": str(exc),
-                        "api_calls": 0,
-                        "duration_seconds": 0,
-                    }
-                results.append(entry)
-                completed_count += 1
-
-                # Print per-task completion line above the spinner
-                idx = entry["task_index"]
-                label = task_labels[idx] if idx < len(task_labels) else f"Task {idx}"
-                dur = entry.get("duration_seconds", 0)
-                status = entry.get("status", "?")
-                icon = "✓" if status == "completed" else "✗"
-                remaining = n_tasks - completed_count
-                completion_line = f"{icon} [{idx+1}/{n_tasks}] {label}  ({dur}s)"
-                if spinner_ref:
-                    try:
-                        spinner_ref.print_above(completion_line)
-                    except Exception:
-                        print(f"  {completion_line}")
-                else:
-                    print(f"  {completion_line}")
-
-                # Update spinner text to show remaining count
-                if spinner_ref and remaining > 0:
-                    try:
-                        spinner_ref.update_text(f"🔀 {remaining} task{'s' if remaining != 1 else ''} remaining")
-                    except Exception as e:
-                        logger.debug("Spinner update_text failed: %s", e)
-
-        # Sort by task_index so results match input order
-        results.sort(key=lambda r: r["task_index"])
-
-    # Notify parent's memory provider of delegation outcomes
-    if parent_agent and hasattr(parent_agent, '_memory_manager') and parent_agent._memory_manager:
-        for entry in results:
-            try:
-                _task_goal = task_list[entry["task_index"]]["goal"] if entry["task_index"] < len(task_list) else ""
-                parent_agent._memory_manager.on_delegation(
-                    task=_task_goal,
-                    result=entry.get("summary", "") or "",
-                    child_session_id=getattr(children[entry["task_index"]][2], "session_id", "") if entry["task_index"] < len(children) else "",
-                )
-            except Exception:
-                pass
-
-    total_duration = round(time.monotonic() - overall_start, 2)
-
-    result_data = {
-        "results": results,
-        "total_duration_seconds": total_duration,
-    }
+    # Blocking path: delegate to the shared _execute_delegation function.
+    # No stop_event is needed here (sync path runs to completion).
+    result_data = _execute_delegation(
+        target_session_id=None,  # Sync path returns result dict directly
+        goal=goal,
+        context=context,
+        toolsets=toolsets,
+        tasks=tasks,
+        max_iterations=max_iterations,
+        acp_command=acp_command,
+        acp_args=acp_args,
+        isolated_state=_isolate_agent_state(parent_agent),
+        stop_event=None,
+    )
 
     return json.dumps(result_data, ensure_ascii=False)
 

@@ -1188,7 +1188,8 @@ class TestBackgroundDelegationNew(unittest.TestCase):
         captured_state = {}
 
         def capture_isolated_state(session_id, goal, context, toolsets, tasks,
-                                   max_iterations, acp_command, acp_args, isolated_state):
+                                   max_iterations, acp_command, acp_args, isolated_state,
+                                   stop_event=None):
             # Modify the isolated state dict (should NOT affect parent)
             isolated_state["_delegate_depth"] = 99
             isolated_state["some_attr"] = "modified_in_background"
