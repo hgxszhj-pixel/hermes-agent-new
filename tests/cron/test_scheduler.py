@@ -621,6 +621,27 @@ class TestDeliverResultErrorReturns:
             result = _deliver_result(job, "Output.")
         assert result is None
 
+    def test_returns_none_for_zulip_delivery(self, monkeypatch):
+        """Zulip cron delivery should resolve and send successfully."""
+        from gateway.config import Platform
+
+        monkeypatch.setenv("ZULIP_HOME_CHANNEL", "99:cron-topic")
+
+        pconfig = MagicMock()
+        pconfig.enabled = True
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.ZULIP: pconfig}
+
+        with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
+             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
+            job = {"id": "zulip-job", "deliver": "zulip"}
+            result = _deliver_result(job, "Output.")
+
+        assert result is None
+        send_mock.assert_called_once()
+        assert send_mock.call_args[0][0] == Platform.ZULIP
+        assert send_mock.call_args[0][2] == "99:cron-topic"
+
     def test_returns_none_for_local_delivery(self):
         """local-only jobs don't deliver — not a failure."""
         job = {"id": "local-job", "deliver": "local"}
