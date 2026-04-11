@@ -6412,6 +6412,19 @@ class AIAgent:
             except Exception:
                 pass
 
+        # Fire pre_compress plugin hook — plugins (e.g. context-mode) can
+        # build a snapshot of session state before compaction discards context.
+        try:
+            from hermes_cli.plugins import invoke_hook
+            invoke_hook(
+                "pre_compress",
+                messages=messages,
+                session_id=self.session_id or "",
+                model=self.model,
+            )
+        except Exception:
+            pass
+
         compressed = self.context_compressor.compress(messages, current_tokens=approx_tokens)
 
         todo_snapshot = self._todo_store.format_for_injection()
@@ -6488,6 +6501,25 @@ class AIAgent:
         try:
             from tools.file_tools import reset_file_dedup
             reset_file_dedup(task_id)
+        except Exception:
+            pass
+
+        # Fire post_compress plugin hook — plugins (e.g. context-mode) can
+        # inject a session guide or restore snapshot into the compacted context.
+        try:
+            from hermes_cli.plugins import invoke_hook
+            _post_results = invoke_hook(
+                "post_compress",
+                messages=compressed,
+                session_id=self.session_id or "",
+                model=self.model,
+            )
+            for _r in _post_results:
+                if isinstance(_r, dict) and _r.get("inject"):
+                    # Plugin wants to inject a message into the compacted context
+                    _injected_content = _r.get("content", "")
+                    if _injected_content:
+                        compressed.append({"role": "user", "content": _injected_content})
         except Exception:
             pass
 

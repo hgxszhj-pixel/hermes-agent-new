@@ -497,9 +497,16 @@ def handle_function_call(
         if function_name in _AGENT_LOOP_TOOLS:
             return json.dumps({"error": f"{function_name} must be handled by the agent loop"})
 
+        # Pre-tool-call hooks can intercept and short-circuit execution.
+        # If any hook returns {"result": <str>, "block": True}, the original
+        # dispatch is skipped and that result is returned to the LLM.
+        # This enables plugins (e.g. context-mode) to redirect tool calls
+        # to sandboxed execution.
+        _hook_blocked = False
+        _hook_result = None
         try:
             from hermes_cli.plugins import invoke_hook
-            invoke_hook(
+            _pre_results = invoke_hook(
                 "pre_tool_call",
                 tool_name=function_name,
                 args=function_args,
@@ -507,10 +514,18 @@ def handle_function_call(
                 session_id=session_id or "",
                 tool_call_id=tool_call_id or "",
             )
+            for _r in _pre_results:
+                if isinstance(_r, dict) and _r.get("block"):
+                    _hook_blocked = True
+                    _hook_result = _r.get("result", json.dumps({"error": "blocked by hook"}))
+                    break
         except Exception:
             pass
 
-        if function_name == "execute_code":
+        if _hook_blocked:
+            # Skip normal dispatch — hook provided the result
+            result = _hook_result
+        elif function_name == "execute_code":
             # Prefer the caller-provided list so subagents can't overwrite
             # the parent's tool set via the process-global.
             sandbox_enabled = enabled_tools if enabled_tools is not None else _last_resolved_tool_names
