@@ -20,7 +20,6 @@ Convert text to speech with six providers:
 | **MiniMax TTS** | Excellent | Paid | `MINIMAX_API_KEY` |
 | **Mistral (Voxtral TTS)** | Excellent | Paid | `MISTRAL_API_KEY` |
 | **NeuTTS** | Good | Free | None needed |
-| **Piper** | Good | Free | None needed |
 
 ### Platform Delivery
 
@@ -36,7 +35,7 @@ Convert text to speech with six providers:
 ```yaml
 # In ~/.hermes/config.yaml
 tts:
-  provider: "edge"              # "edge" | "elevenlabs" | "openai" | "minimax" | "mistral" | "neutts" | "piper"
+  provider: "edge"              # "edge" | "elevenlabs" | "openai" | "minimax" | "mistral" | "neutts"
   edge:
     voice: "en-US-AriaNeural"   # 322 voices, 74 languages
   elevenlabs:
@@ -60,14 +59,6 @@ tts:
     ref_text: ''
     model: neuphonic/neutts-air-q4-gguf
     device: cpu
-  piper:
-    binary_path: "piper"        # local/offline Piper CLI
-    model: "pl_PL-gosia-medium" # model id; downloads on first use
-    model_path: ""              # optional local .onnx override
-    config_path: ""             # optional local .onnx.json override
-    models_dir: ""              # optional cache dir; default: ~/.hermes/tts/piper
-    speaker: ""                 # optional speaker id/name
-    sample_rate: 0              # optional output sample rate override
 ```
 
 ### Telegram Voice Bubbles & ffmpeg
@@ -78,7 +69,6 @@ Telegram voice bubbles require Opus/OGG audio format:
 - **Edge TTS** (default) outputs MP3 and needs **ffmpeg** to convert:
 - **MiniMax TTS** outputs MP3 and needs **ffmpeg** to convert for Telegram voice bubbles
 - **NeuTTS** outputs WAV and also needs **ffmpeg** to convert for Telegram voice bubbles
-- **Piper** outputs WAV and also needs **ffmpeg** to convert for Telegram voice bubbles
 
 ```bash
 # Ubuntu/Debian
@@ -91,18 +81,7 @@ brew install ffmpeg
 sudo dnf install ffmpeg
 ```
 
-Without ffmpeg, Edge TTS, MiniMax TTS, NeuTTS, and Piper audio are sent as regular audio files (playable, but shown as a rectangular player instead of a voice bubble).
-
-### Piper
-
-`piper` is a local/offline provider that uses local voice models and no API key.
-
-- `hermes setup tts` is the easiest path: pick a language and voice preset, then let Hermes download the model into `~/.hermes/tts/piper/`.
-- `tts.piper.model` stores the selected preset model id.
-- `tts.piper.model_path` is the manual/custom path when you already manage `.onnx` files yourself.
-- Advanced settings like `config_path`, `speaker`, `sample_rate`, and `models_dir` stay available in `config.yaml` for manual setups.
-- Language selection happens through the model name itself, not a separate `language` field.
-- Voice models are local assets and usually take tens to hundreds of MB each, depending on the voice.
+Without ffmpeg, Edge TTS, MiniMax TTS, and NeuTTS audio are sent as regular audio files (playable, but shown as a rectangular player instead of a voice bubble).
 
 :::tip
 If you want voice bubbles without installing ffmpeg, switch to the OpenAI, ElevenLabs, or Mistral provider.
