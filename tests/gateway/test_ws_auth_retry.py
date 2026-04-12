@@ -137,6 +137,7 @@ class TestMatrixSyncAuthRetry:
 
         adapter._client = MagicMock()
         adapter._client.sync = fake_sync
+        adapter._client.sync_store.get_next_batch = AsyncMock(return_value=None)
 
         async def run():
             import sys
@@ -164,6 +165,7 @@ class TestMatrixSyncAuthRetry:
 
         adapter._client = MagicMock()
         adapter._client.sync = fake_sync
+        adapter._client.sync_store.get_next_batch = AsyncMock(return_value=None)
 
         async def run():
             import types
@@ -198,6 +200,7 @@ class TestMatrixSyncAuthRetry:
 
         adapter._client = MagicMock()
         adapter._client.sync = fake_sync
+        adapter._client.sync_store.get_next_batch = AsyncMock(return_value=None)
 
         async def run():
             import types
