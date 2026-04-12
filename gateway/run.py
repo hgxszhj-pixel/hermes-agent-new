@@ -305,6 +305,36 @@ logger = logging.getLogger(__name__)
 _AGENT_PENDING_SENTINEL = object()
 
 
+def _reconfigure_stream_utf8(handler: logging.StreamHandler) -> None:
+    """Best-effort UTF-8 stream reconfigure for Windows consoles."""
+    stream = getattr(handler, "stream", None)
+    if stream is None:
+        return
+    try:
+        stream.reconfigure(encoding="utf-8")
+    except AttributeError:
+        pass
+
+
+def _install_bootstrap_stderr_handler() -> Optional[logging.Handler]:
+    """Install a temporary UTF-8 stderr handler for early startup logs."""
+    if sys.platform != "win32":
+        return None
+
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers:
+        if isinstance(handler, logging.StreamHandler):
+            _reconfigure_stream_utf8(handler)
+            return None
+
+    handler = logging.StreamHandler()
+    _reconfigure_stream_utf8(handler)
+    handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    handler._hermes_bootstrap_stderr = True  # type: ignore[attr-defined]
+    root_logger.addHandler(handler)
+    return handler
+
+
 def _resolve_runtime_agent_kwargs() -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances."""
     from hermes_cli.runtime_provider import (
@@ -1541,9 +1571,9 @@ class GatewayRunner:
                         error_code=None,
                         error_message=None,
                     )
-                    logger.info("[OK] %s connected", platform.value)
+                    logger.info("✓ %s connected", platform.value)
                 else:
-                    logger.warning("[X] %s failed to connect", platform.value)
+                    logger.warning("✗ %s failed to connect", platform.value)
                     if adapter.has_fatal_error:
                         self._update_platform_runtime_status(
                             platform.value,
@@ -1583,13 +1613,13 @@ class GatewayRunner:
                             "next_retry": time.monotonic() + 30,
                         }
             except Exception as e:
+                logger.error("✗ %s error: %s", platform.value, e)
                 self._update_platform_runtime_status(
                     platform.value,
                     platform_state="retrying",
                     error_code=None,
                     error_message=str(e),
                 )
-                logger.error("[X] %s error: %s", platform.value, e)
                 startup_retryable_errors.append(f"{platform.value}: {e}")
                 # Unexpected exceptions are typically transient — queue for retry
                 self._failed_platforms[platform] = {
@@ -1874,7 +1904,7 @@ class GatewayRunner:
                             error_code=None,
                             error_message=None,
                         )
-                        logger.info("[OK] %s reconnected successfully", platform.value)
+                        logger.info("✓ %s reconnected successfully", platform.value)
 
                         # Rebuild channel directory with the new adapter
                         try:
@@ -1983,12 +2013,12 @@ class GatewayRunner:
                 try:
                     await adapter.cancel_background_tasks()
                 except Exception as e:
-                    logger.debug("[X] %s background-task cancel error: %s", platform.value, e)
+                    logger.debug("✗ %s background-task cancel error: %s", platform.value, e)
                 try:
                     await adapter.disconnect()
-                    logger.info("[--] %s disconnected", platform.value)
+                    logger.info("✓ %s disconnected", platform.value)
                 except Exception as e:
-                    logger.error("[X] %s disconnect error: %s", platform.value, e)
+                    logger.error("✗ %s disconnect error: %s", platform.value, e)
 
             for _task in list(self._background_tasks):
                 if _task is self._stop_task:
@@ -2386,7 +2416,7 @@ class GatewayRunner:
                     tmp.replace(response_path)
                 except OSError as e:
                     logger.warning("Failed to write update response: %s", e)
-                    return f"[X] Failed to send response to update process: {e}"
+                    return f"✗ Failed to send response to update process: {e}"
                 _update_prompts.pop(_quick_key, None)
                 label = response_text if len(response_text) <= 20 else response_text[:20] + "…"
                 return f"✓ Sent `{label}` to the update process."
@@ -6362,21 +6392,21 @@ class GatewayRunner:
         # Block non-messaging platforms (API server, webhooks, ACP)
         platform = event.source.platform
         if platform not in self._UPDATE_ALLOWED_PLATFORMS:
-            return "[X] /update is only available from messaging platforms. Run `hermes update` from the terminal."
+            return "✗ /update is only available from messaging platforms. Run `hermes update` from the terminal."
 
         if is_managed():
-            return f"[X] {format_managed_message('update Hermes Agent')}"
+            return f"✗ {format_managed_message('update Hermes Agent')}"
 
         project_root = Path(__file__).parent.parent.resolve()
         git_dir = project_root / '.git'
 
         if not git_dir.exists():
-            return "[X] Not a git repository — cannot update."
+            return "✗ Not a git repository — cannot update."
 
         hermes_cmd = _resolve_hermes_bin()
         if not hermes_cmd:
             return (
-                " [X] Could not locate the `hermes` command. "
+                "✗ Could not locate the `hermes` command. "
                 "Hermes is running, but the update command could not find the "
                 "executable on PATH or via the current Python interpreter. "
                 "Try running `hermes update` manually in your terminal."
@@ -6433,7 +6463,7 @@ class GatewayRunner:
         except Exception as e:
             pending_path.unlink(missing_ok=True)
             exit_code_path.unlink(missing_ok=True)
-            return f"[X] Failed to start update: {e}"
+            return f"✗ Failed to start update: {e}"
 
         self._schedule_update_notification_watch()
         return "⚕ Starting Hermes update… I'll stream progress here."
@@ -8473,19 +8503,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                  Useful for systemd services to avoid restart-loop deadlocks
                  when the previous process hasn't fully exited yet.
     """
-    # ── Fix Windows cp950 logging encoding ─────────────────────────────
-    # Remove all existing handlers and replace with UTF-8 one.
-    # Must happen BEFORE any logging call to prevent default handler creation.
-    root_logger = logging.getLogger()
-    for h in root_logger.handlers[:]:
-        root_logger.removeHandler(h)
-    new_handler = logging.StreamHandler()
-    try:
-        new_handler.stream.reconfigure(encoding="utf-8")
-    except AttributeError:
-        pass
-    new_handler.setFormatter(logging.Formatter('%(levelname)s %(name)s: %(message)s'))
-    root_logger.addHandler(new_handler)
+    bootstrap_stderr = _install_bootstrap_stderr_handler()
 
     # ── Duplicate-instance guard ──────────────────────────────────────
     # Prevent two gateways from running under the same HERMES_HOME.
@@ -8567,6 +8585,9 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # Idempotent, so repeated calls from AIAgent.__init__ won't duplicate.
     from hermes_logging import setup_logging
     setup_logging(hermes_home=_hermes_home, mode="gateway")
+    if bootstrap_stderr is not None:
+        logging.getLogger().removeHandler(bootstrap_stderr)
+        bootstrap_stderr.close()
 
     # Optional stderr handler — level driven by -v/-q flags on the CLI.
     # verbosity=None (-q/--quiet): no stderr output
@@ -8578,10 +8599,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
 
         _stderr_level = {0: logging.WARNING, 1: logging.INFO}.get(verbosity, logging.DEBUG)
         _stderr_handler = logging.StreamHandler()
-        try:
-            _stderr_handler.stream.reconfigure(encoding="utf-8")
-        except AttributeError:
-            pass
+        _reconfigure_stream_utf8(_stderr_handler)
         _stderr_handler.setLevel(_stderr_level)
         _stderr_handler.setFormatter(RedactingFormatter('%(levelname)s %(name)s: %(message)s'))
         logging.getLogger().addHandler(_stderr_handler)

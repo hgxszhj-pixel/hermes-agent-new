@@ -1,3 +1,4 @@
+import logging
 import pytest
 from unittest.mock import AsyncMock
 
@@ -202,3 +203,45 @@ async def test_start_gateway_replace_force_uses_terminate_pid(monkeypatch, tmp_p
 
     assert ok is True
     assert calls == [(42, False), (42, True)]
+
+
+@pytest.mark.asyncio
+async def test_start_gateway_removes_bootstrap_stderr_handler_after_setup(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    class _CleanExitRunner:
+        def __init__(self, config):
+            self.config = config
+            self.should_exit_cleanly = True
+            self.exit_reason = None
+            self.adapters = {}
+
+        async def start(self):
+            return True
+
+        async def stop(self):
+            return None
+
+    root = logging.getLogger()
+    original_handlers = list(root.handlers)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+
+    monkeypatch.setattr("gateway.run.sys.platform", "win32")
+    monkeypatch.setattr("gateway.status.get_running_pid", lambda: None)
+    monkeypatch.setattr("tools.skills_sync.sync_skills", lambda quiet=True: None)
+    monkeypatch.setattr("hermes_logging.setup_logging", lambda hermes_home, mode: tmp_path)
+    monkeypatch.setattr("hermes_logging._add_rotating_handler", lambda *args, **kwargs: None)
+    monkeypatch.setattr("gateway.run.GatewayRunner", _CleanExitRunner)
+
+    from gateway.run import start_gateway
+
+    try:
+        ok = await start_gateway(config=GatewayConfig(), replace=False, verbosity=None)
+        assert ok is True
+        assert not any(getattr(handler, "_hermes_bootstrap_stderr", False) for handler in root.handlers)
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        for handler in original_handlers:
+            root.addHandler(handler)
