@@ -1367,6 +1367,7 @@ _PIPER_LANGUAGE_PRESETS = [
 
 _PIPER_CUSTOM_LANGUAGE_LABEL = "Other / any Piper model"
 _PIPER_MORE_LANGUAGES_LABEL = "More languages"
+_PIPER_BACK_LABEL = "Back"
 _PIPER_CUSTOM_MODEL_EXAMPLE = "en_US-lessac-medium"
 _PIPER_LOCAL_MODELS_LABEL = "Local downloaded models"
 _PIPER_KEEP_CURRENT_LABEL = "Keep current Piper settings"
@@ -1547,8 +1548,8 @@ def _configure_piper_settings(config: dict) -> bool:
         if not _ensure_piper_binary_ready(piper_cfg, prompt_for_path=True):
             return False
 
-    local_models = _list_local_piper_models(config)
     while True:
+        local_models = _list_local_piper_models(config)
         mode_choices = ["Preset language and voice"]
         if local_models:
             mode_choices.append(_PIPER_LOCAL_MODELS_LABEL)
@@ -1578,95 +1579,119 @@ def _configure_piper_settings(config: dict) -> bool:
             if not _ensure_piper_binary_ready(piper_cfg, prompt_for_path=False):
                 return False
             continue
-        break
-
-    if selected_mode == "Preset language and voice":
-        current_model = str(piper_cfg.get("model") or "")
-        default_language_idx, default_voice_idx = _find_piper_preset_indices(current_model)
-        current_language_label = _PIPER_LANGUAGE_PRESETS[default_language_idx][0]
-        primary_language_choices, more_language_choices = _get_piper_language_choice_groups()
-        language_choices = list(primary_language_choices)
-        if more_language_choices:
-            language_choices.append(_PIPER_MORE_LANGUAGES_LABEL)
-        language_choices.append(_PIPER_CUSTOM_LANGUAGE_LABEL)
-        if current_language_label in primary_language_choices:
-            language_default_idx = language_choices.index(current_language_label)
-        elif current_language_label in more_language_choices:
-            language_default_idx = language_choices.index(_PIPER_MORE_LANGUAGES_LABEL)
-        else:
-            language_default_idx = language_choices.index(_PIPER_CUSTOM_LANGUAGE_LABEL)
-        language_idx = prompt_choice(
-            "Select Piper language:",
-            language_choices,
-            language_default_idx,
-        )
-        selected_language_label = language_choices[language_idx]
-        if selected_language_label == _PIPER_MORE_LANGUAGES_LABEL:
-            more_default_idx = more_language_choices.index(current_language_label) if current_language_label in more_language_choices else 0
-            more_language_idx = prompt_choice(
-                "Select Piper language (more):",
-                more_language_choices,
-                more_default_idx,
-            )
-            selected_language_label = more_language_choices[more_language_idx]
-        if selected_language_label == _PIPER_CUSTOM_LANGUAGE_LABEL:
-            print_info(f"Browse available Piper voices/models: {PIPER_VOICE_CATALOG_URL}")
-            current_model_value = str(piper_cfg.get("model") or "").strip()
-            default_custom_model = (
-                current_model_value
-                if current_model_value and "_" in current_model_value and "-" in current_model_value
-                else _PIPER_CUSTOM_MODEL_EXAMPLE
-            )
-            selected_model = prompt(
-                "Piper model id",
-                default_custom_model,
-            ).strip()
-        else:
-            voice_presets = _PIPER_LANGUAGE_PRESET_MAP[selected_language_label]
-            voice_idx = prompt_choice(
-                f"Select Piper voice for {selected_language_label}:",
-                [label for label, _model in voice_presets],
-                default_voice_idx if selected_language_label == current_language_label else 0,
-            )
-            selected_model = voice_presets[voice_idx][1]
-        piper_cfg["model"] = selected_model
-        piper_cfg["model_path"] = ""
-        piper_cfg["config_path"] = ""
-        if prompt_yes_no("Download this Piper voice now?", True):
-            print()
-            print_info("Downloading Piper voice files...")
-            tts_cfg["piper"] = piper_cfg
-            downloaded, reason = _download_piper_model_during_setup(config)
-            if not downloaded:
-                print_warning(f"Could not download Piper voice yet: {reason}")
-                print_info(f"Verify the Piper model id in the official voice catalog: {_PIPER_VOICE_CATALOG_URL}")
-                print_info("Expected format: <locale>-<voice>-<quality> (for example en_US-lessac-medium).")
-                print_info("Hermes can try again later, but Piper will not be fully ready until the model is local.")
-    elif selected_mode == _PIPER_LOCAL_MODELS_LABEL:
-        current_model = str(piper_cfg.get("model") or "").strip()
-        default_local_idx = 0
-        for idx, (_label, model_id) in enumerate(local_models):
-            if model_id == current_model:
-                default_local_idx = idx
+        if selected_mode == "Preset language and voice":
+            current_model = str(piper_cfg.get("model") or "")
+            default_language_idx, default_voice_idx = _find_piper_preset_indices(current_model)
+            current_language_label = _PIPER_LANGUAGE_PRESETS[default_language_idx][0]
+            primary_language_choices, more_language_choices = _get_piper_language_choice_groups()
+            selected_language_label = None
+            while True:
+                language_choices = list(primary_language_choices)
+                if more_language_choices:
+                    language_choices.append(_PIPER_MORE_LANGUAGES_LABEL)
+                language_choices.extend([_PIPER_CUSTOM_LANGUAGE_LABEL, _PIPER_BACK_LABEL])
+                if current_language_label in primary_language_choices:
+                    language_default_idx = language_choices.index(current_language_label)
+                elif current_language_label in more_language_choices:
+                    language_default_idx = language_choices.index(_PIPER_MORE_LANGUAGES_LABEL)
+                else:
+                    language_default_idx = language_choices.index(_PIPER_CUSTOM_LANGUAGE_LABEL)
+                language_idx = prompt_choice(
+                    "Select Piper language:",
+                    language_choices,
+                    language_default_idx,
+                )
+                selected_language_label = language_choices[language_idx]
+                if selected_language_label == _PIPER_BACK_LABEL:
+                    break
+                if selected_language_label == _PIPER_MORE_LANGUAGES_LABEL:
+                    more_choices = list(more_language_choices) + [_PIPER_BACK_LABEL]
+                    more_default_idx = (
+                        more_choices.index(current_language_label)
+                        if current_language_label in more_language_choices
+                        else 0
+                    )
+                    more_language_idx = prompt_choice(
+                        "Select Piper language (more):",
+                        more_choices,
+                        more_default_idx,
+                    )
+                    selected_language_label = more_choices[more_language_idx]
+                    if selected_language_label == _PIPER_BACK_LABEL:
+                        continue
+                if selected_language_label == _PIPER_CUSTOM_LANGUAGE_LABEL:
+                    print_info(f"Browse available Piper voices/models: {PIPER_VOICE_CATALOG_URL}")
+                    current_model_value = str(piper_cfg.get("model") or "").strip()
+                    default_custom_model = (
+                        current_model_value
+                        if current_model_value and "_" in current_model_value and "-" in current_model_value
+                        else _PIPER_CUSTOM_MODEL_EXAMPLE
+                    )
+                    selected_model = prompt(
+                        "Piper model id",
+                        default_custom_model,
+                    ).strip()
+                else:
+                    voice_presets = _PIPER_LANGUAGE_PRESET_MAP[selected_language_label]
+                    voice_choices = [label for label, _model in voice_presets] + [_PIPER_BACK_LABEL]
+                    voice_idx = prompt_choice(
+                        f"Select Piper voice for {selected_language_label}:",
+                        voice_choices,
+                        default_voice_idx if selected_language_label == current_language_label else 0,
+                    )
+                    if voice_choices[voice_idx] == _PIPER_BACK_LABEL:
+                        continue
+                    selected_model = voice_presets[voice_idx][1]
+                piper_cfg["model"] = selected_model
+                piper_cfg["model_path"] = ""
+                piper_cfg["config_path"] = ""
+                if prompt_yes_no("Download this Piper voice now?", True):
+                    print()
+                    print_info("Downloading Piper voice files...")
+                    tts_cfg["piper"] = piper_cfg
+                    downloaded, reason = _download_piper_model_during_setup(config)
+                    if not downloaded:
+                        print_warning(f"Could not download Piper voice yet: {reason}")
+                        print_info(f"Verify the Piper model id in the official voice catalog: {_PIPER_VOICE_CATALOG_URL}")
+                        print_info("Expected format: <locale>-<voice>-<quality> (for example en_US-lessac-medium).")
+                        print_info("Hermes can try again later, but Piper will not be fully ready until the model is local.")
                 break
-        local_choice_idx = prompt_choice(
-            "Select local Piper model:",
-            [label for label, _model_id in local_models],
-            default_local_idx,
-        )
-        selected_model = local_models[local_choice_idx][1]
-        piper_cfg["model"] = selected_model
-        piper_cfg["model_path"] = ""
-        piper_cfg["config_path"] = ""
-        print_success(f"Using local Piper model: {selected_model}")
-    elif selected_mode == "Local model path (manual/custom)":
-        current_model_path = str(piper_cfg.get("model_path") or "")
-        print_info("Point this to the local Piper .onnx model file, not the folder.")
-        print_info("The matching .onnx.json file should be next to it unless you set config_path manually.")
-        print_info("Example: ~/.hermes/tts/piper/en_US-lessac-medium.onnx")
-        piper_cfg["model_path"] = prompt("Piper model path", current_model_path)
-    else:
+            if selected_language_label == _PIPER_BACK_LABEL:
+                continue
+            break
+
+        if selected_mode == _PIPER_LOCAL_MODELS_LABEL:
+            current_model = str(piper_cfg.get("model") or "").strip()
+            local_choices = [label for label, _model_id in local_models] + [_PIPER_BACK_LABEL]
+            default_local_idx = 0
+            for idx, (_label, model_id) in enumerate(local_models):
+                if model_id == current_model:
+                    default_local_idx = idx
+                    break
+            local_choice_idx = prompt_choice(
+                "Select local Piper model:",
+                local_choices,
+                default_local_idx,
+            )
+            if local_choices[local_choice_idx] == _PIPER_BACK_LABEL:
+                continue
+            selected_model = local_models[local_choice_idx][1]
+            piper_cfg["model"] = selected_model
+            piper_cfg["model_path"] = ""
+            piper_cfg["config_path"] = ""
+            print_success(f"Using local Piper model: {selected_model}")
+            break
+
+        if selected_mode == "Local model path (manual/custom)":
+            current_model_path = str(piper_cfg.get("model_path") or "")
+            print_info("Point this to the local Piper .onnx model file, not the folder.")
+            print_info("The matching .onnx.json file should be next to it unless you set config_path manually.")
+            print_info("Example: ~/.hermes/tts/piper/en_US-lessac-medium.onnx")
+            piper_cfg["model_path"] = prompt("Piper model path", current_model_path)
+            break
+
         print_info("Keeping current Piper model settings.")
+        break
 
     tts_cfg["piper"] = piper_cfg
 

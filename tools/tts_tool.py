@@ -212,11 +212,13 @@ def _convert_to_opus(mp3_path: str) -> Optional[str]:
                 "-ar",
                 "48000",
                 "-b:a",
-                "64k",
+                "32k",
                 "-application",
                 "voip",
-                "-vbr",
-                "off",
+                "-compression_level",
+                "10",
+                "-frame_duration",
+                "20",
                 ogg_path,
             ],
             capture_output=True, timeout=30,
@@ -945,11 +947,21 @@ def text_to_speech_tool(
         # Try Opus conversion for Telegram compatibility
         # Edge TTS outputs MP3, NeuTTS outputs WAV — both need ffmpeg conversion
         voice_compatible = False
-        if provider in ("edge", "neutts", "minimax", "piper") and not file_str.endswith(".ogg"):
+        requires_telegram_opus_transcode = provider in ("edge", "neutts", "minimax", "piper")
+        if requires_telegram_opus_transcode and not file_str.endswith(".ogg"):
             opus_path = _convert_to_opus(file_str)
             if opus_path:
                 file_str = opus_path
                 voice_compatible = True
+            elif want_opus and provider == "piper":
+                return json.dumps({
+                    "success": False,
+                    "error": (
+                        f"{provider.title()} TTS generated audio, but Hermes could not convert it "
+                        "to a Telegram-compatible OGG/Opus voice note. Verify ffmpeg is installed "
+                        "and retry after checking the conversion logs."
+                    ),
+                }, ensure_ascii=False)
         elif provider in ("elevenlabs", "openai"):
             # These providers can output Opus natively if the path ends in .ogg.
             voice_compatible = file_str.endswith(".ogg") and _probe_audio_codec(file_str) == "opus"

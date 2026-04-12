@@ -205,6 +205,24 @@ def test_text_to_speech_tool_does_not_mark_non_opus_ogg_as_voice(tmp_path, monke
     assert result["media_tag"] == f"MEDIA:{ogg_path}"
 
 
+def test_text_to_speech_tool_requires_telegram_opus_for_piper(tmp_path, monkeypatch):
+    wav_path = tmp_path / "tts.wav"
+
+    def fake_generate(text, output_path, _tts_config):
+        Path(output_path).write_bytes(b"RIFFfake")
+        return output_path
+
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: {"provider": "piper", "piper": {"model": "pl_PL-gosia-medium"}})
+    monkeypatch.setattr(tts_tool, "_generate_piper", fake_generate)
+    monkeypatch.setattr(tts_tool, "_convert_to_opus", lambda _path: None)
+
+    result = json.loads(tts_tool.text_to_speech_tool("Czesc", output_path=str(wav_path)))
+
+    assert result["success"] is False
+    assert "Telegram-compatible OGG/Opus voice note" in result["error"]
+
+
 def test_text_to_speech_tool_reports_missing_piper_binary(monkeypatch, tmp_path):
     monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: {"provider": "piper", "piper": {"model": "pl_PL-gosia-medium"}})
     monkeypatch.setattr(
