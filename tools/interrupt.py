@@ -20,32 +20,50 @@ import threading
 _interrupted_threads: set[int] = set()
 _lock = threading.Lock()
 
+# Global (broadcast) interrupt flag.  Set when set_interrupt() is called
+# without an explicit thread_id so that callers on ANY thread see the
+# interrupt — this preserves backward compatibility for CLI and tests where
+# the signaling thread and the checking thread are different.
+_global_interrupted: bool = False
+
 
 def set_interrupt(active: bool, thread_id: int | None = None) -> None:
-    """Set or clear interrupt for a specific thread.
+    """Set or clear interrupt for a specific thread (or globally).
 
     Args:
         active: True to signal interrupt, False to clear it.
-        thread_id: Target thread ident.  When None, targets the
-                   current thread (backward compat for CLI/tests).
+        thread_id: Target thread ident.  When None, sets a global flag
+                   visible to ALL threads (backward compat for CLI/tests
+                   where the caller and the tool thread differ).  When
+                   explicitly provided, only that thread is targeted
+                   (gateway per-session isolation).
     """
-    tid = thread_id if thread_id is not None else threading.current_thread().ident
-    with _lock:
-        if active:
-            _interrupted_threads.add(tid)
-        else:
-            _interrupted_threads.discard(tid)
+    global _global_interrupted
+    if thread_id is not None:
+        with _lock:
+            if active:
+                _interrupted_threads.add(thread_id)
+            else:
+                _interrupted_threads.discard(thread_id)
+    else:
+        with _lock:
+            _global_interrupted = active
+            if not active:
+                # Also clear any per-thread entries for the current thread
+                _interrupted_threads.discard(threading.current_thread().ident)
 
 
 def is_interrupted() -> bool:
     """Check if an interrupt has been requested for the current thread.
 
-    Safe to call from any thread — each thread only sees its own
-    interrupt state.
+    Returns True when either the global broadcast flag is set OR the
+    current thread has been explicitly targeted via set_interrupt().
+
+    Safe to call from any thread.
     """
     tid = threading.current_thread().ident
     with _lock:
-        return tid in _interrupted_threads
+        return _global_interrupted or tid in _interrupted_threads
 
 
 # ---------------------------------------------------------------------------

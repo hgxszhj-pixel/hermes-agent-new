@@ -334,10 +334,22 @@ class TestChannelDirectory(unittest.TestCase):
     """Verify email in channel directory session-based discovery."""
 
     def test_email_in_session_discovery(self):
+        """Email uses session-based discovery via the generic Platform loop.
+
+        build_channel_directory iterates all Platform members and calls
+        _build_from_sessions() for any platform not in _SKIP_SESSION_DISCOVERY.
+        Email is not skipped, so it is always included via this path.
+        """
         import gateway.channel_directory
         import inspect
         source = inspect.getsource(gateway.channel_directory.build_channel_directory)
-        self.assertIn('"email"', source)
+        # Email discovery relies on _build_from_sessions (generic loop),
+        # not an explicit "email" branch.
+        self.assertIn("_build_from_sessions", source)
+        # The skip set must not contain "email" — if it did, email would be
+        # silently excluded from session-based channel discovery.
+        self.assertNotIn('"email"', source.split("_SKIP_SESSION_DISCOVERY")[1]
+                         if "_SKIP_SESSION_DISCOVERY" in source else "")
 
 
 class TestGatewaySetup(unittest.TestCase):

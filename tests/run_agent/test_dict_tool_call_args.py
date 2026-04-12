@@ -39,13 +39,21 @@ class _FakeChatCompletions:
         )
 
 
+# Shared completions instance — _interruptible_api_call creates a new
+# OpenAI client per request, so state must survive across client instances.
+_shared_completions = _FakeChatCompletions()
+
+
 class _FakeClient:
     def __init__(self):
-        self.chat = SimpleNamespace(completions=_FakeChatCompletions())
+        self.chat = SimpleNamespace(completions=_shared_completions)
 
 
 def test_tool_call_validation_accepts_dict_arguments(monkeypatch):
     from run_agent import AIAgent
+
+    # Reset shared call counter so the test is isolated when run multiple times.
+    _shared_completions.calls = 0
 
     monkeypatch.setattr("run_agent.OpenAI", lambda **kwargs: _FakeClient())
     monkeypatch.setattr(

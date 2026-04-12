@@ -190,7 +190,7 @@ class TestGatewayCleanupWiring:
     def test_gateway_stop_calls_close(self):
         """gateway stop() should call close() on all running agents."""
         import asyncio
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import AsyncMock, MagicMock, patch
 
         runner = MagicMock()
         runner._running = True
@@ -201,6 +201,7 @@ class TestGatewayCleanupWiring:
         runner._pending_approvals = {}
         runner._shutdown_event = asyncio.Event()
         runner._exit_reason = None
+        runner._drain_active_agents = AsyncMock(return_value=({}, False))
 
         mock_agent_1 = MagicMock()
         mock_agent_2 = MagicMock()
