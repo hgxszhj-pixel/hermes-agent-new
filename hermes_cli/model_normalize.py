@@ -8,8 +8,9 @@ Different LLM providers expect model identifiers in different formats:
   hyphens: ``claude-sonnet-4-6``.
 - **Copilot** expects bare names *with* dots preserved:
   ``claude-sonnet-4.6``.
-- **OpenCode Zen** follows the same dot-to-hyphen convention as
-  Anthropic: ``claude-sonnet-4-6``.
+- **OpenCode Zen** is mixed-mode: Claude models use Anthropic-style
+  dot-to-hyphen names, while GPT, MiniMax, Gemini, GLM, Kimi, etc.
+  keep their native dotted model ids.
 - **OpenCode Go** preserves dots in model names: ``minimax-m2.7``.
 - **DeepSeek** only accepts two model identifiers:
   ``deepseek-chat`` and ``deepseek-reasoner``.
@@ -67,7 +68,6 @@ _AGGREGATOR_PROVIDERS: frozenset[str] = frozenset({
 # Providers that want bare names with dots replaced by hyphens.
 _DOT_TO_HYPHEN_PROVIDERS: frozenset[str] = frozenset({
     "anthropic",
-    "opencode-zen",
 })
 
 # Providers that want bare names with dots preserved.
@@ -284,6 +284,27 @@ def _prepend_vendor(model_name: str) -> str:
     return model_name
 
 
+def _normalize_for_opencode_provider(model_name: str, provider: str) -> str:
+    """Normalize a model id for OpenCode's provider-specific API surface."""
+    bare = _strip_matching_provider_prefix(model_name, provider)
+    if "/" in bare:
+        return bare
+
+    # OpenCode Zen only uses Anthropic-style dot→hyphen ids for Claude models.
+    if provider == "opencode-zen":
+        try:
+            from hermes_cli.models import opencode_model_api_mode
+
+            if opencode_model_api_mode(provider, bare) == "anthropic_messages":
+                return _dots_to_hyphens(bare)
+        except Exception:
+            # Best-effort fallback: only Claude models should be rewritten.
+            if bare.lower().startswith("claude-"):
+                return _dots_to_hyphens(bare)
+
+    return bare
+
+
 # ---------------------------------------------------------------------------
 # Main normalisation entry point
 # ---------------------------------------------------------------------------
@@ -351,12 +372,16 @@ def normalize_model_for_provider(model_input: str, target_provider: str) -> str:
     if provider in _AGGREGATOR_PROVIDERS:
         return _prepend_vendor(name)
 
-    # --- Anthropic / OpenCode: strip matching provider prefix, dots -> hyphens ---
+    # --- Anthropic: strip matching provider prefix, dots -> hyphens ---
     if provider in _DOT_TO_HYPHEN_PROVIDERS:
         bare = _strip_matching_provider_prefix(name, provider)
         if "/" in bare:
             return bare
         return _dots_to_hyphens(bare)
+
+    # --- OpenCode: strip matching provider prefix; Zen rewrites dots only for Claude ---
+    if provider in {"opencode-zen", "opencode-go"}:
+        return _normalize_for_opencode_provider(name, provider)
 
     # --- Copilot: strip matching provider prefix, keep dots ---
     if provider in _STRIP_VENDOR_ONLY_PROVIDERS:
