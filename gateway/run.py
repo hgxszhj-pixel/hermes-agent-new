@@ -76,6 +76,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # Resolve Hermes home directory (respects HERMES_HOME override)
 from hermes_constants import get_hermes_home
+from gateway.feishu_usage_footer import (
+    build_feishu_usage_footer_from_agent_result,
+    format_elapsed_compact as _format_elapsed_compact,
+    format_usage_compact as _format_usage_compact,
+)
 from utils import atomic_yaml_write, is_truthy_value
 _hermes_home = get_hermes_home()
 
@@ -1027,6 +1032,51 @@ class GatewayRunner:
 
     def _status_action_gerund(self) -> str:
         return "restarting" if self._restart_requested else "shutting down"
+
+    def _build_feishu_usage_footer(
+        self,
+        *,
+        source: SessionSource,
+        agent_result: Dict[str, Any],
+        response_time: float,
+    ) -> str:
+        if source.platform != Platform.FEISHU:
+            return ""
+
+        runtime = _resolve_runtime_agent_kwargs()
+        return build_feishu_usage_footer_from_agent_result(
+            agent_result,
+            response_time=response_time,
+            provider=runtime.get("provider") or "",
+            base_url=runtime.get("base_url") or "",
+            api_key=runtime.get("api_key") or "",
+            default_model=_resolve_gateway_model() or "unknown",
+        )
+
+    def _append_feishu_usage_footer(
+        self,
+        response: str,
+        *,
+        source: SessionSource,
+        agent_result: Dict[str, Any],
+        response_time: float,
+    ) -> str:
+        if not response or source.platform != Platform.FEISHU:
+            return response
+        footer = self._build_feishu_usage_footer(
+            source=source,
+            agent_result=agent_result,
+            response_time=response_time,
+        )
+        if not footer:
+            return response
+        return (
+            "[[HERMES_STATUS:completed]]\n"
+            f"{response.rstrip()}\n\n"
+            "[[HERMES_FOOTER]]\n"
+            f"{footer}\n"
+            "[[/HERMES_FOOTER]]"
+        )
 
     def _queue_during_drain_enabled(self) -> bool:
         return self._restart_requested and self._busy_input_mode == "queue"
@@ -3616,7 +3666,7 @@ class GatewayRunner:
                 )
             except Exception:
                 _show_reasoning_effective = getattr(self, "_show_reasoning", False)
-            if _show_reasoning_effective and response:
+            if _show_reasoning_effective and response and source.platform != Platform.FEISHU:
                 last_reasoning = agent_result.get("last_reasoning")
                 if last_reasoning:
                     # Collapse long reasoning to keep messages readable
@@ -3627,6 +3677,36 @@ class GatewayRunner:
                     else:
                         display_reasoning = last_reasoning.strip()
                     response = f"💭 **Reasoning:**\n```\n{display_reasoning}\n```\n\n{response}"
+
+            if response and source.platform == Platform.FEISHU:
+                feishu_sections = [response.rstrip()]
+                last_reasoning = str(agent_result.get("last_reasoning") or "").strip()
+                if last_reasoning:
+                    feishu_sections.append(
+                        "[[HERMES_REASONING]]\n"
+                        f"{last_reasoning}\n"
+                        "[[/HERMES_REASONING]]"
+                    )
+                tool_activity = [
+                    str(line).strip()
+                    for line in (agent_result.get("tool_activity") or [])
+                    if str(line).strip()
+                ]
+                if tool_activity:
+                    feishu_sections.append(
+                        "[[HERMES_TOOLS]]\n"
+                        + "\n".join(tool_activity)
+                        + "\n[[/HERMES_TOOLS]]"
+                    )
+                response = "\n\n".join(section for section in feishu_sections if section.strip())
+
+            if response:
+                response = self._append_feishu_usage_footer(
+                    response,
+                    source=source,
+                    agent_result=agent_result,
+                    response_time=_response_time,
+                )
 
             # Emit agent:end hook
             await self.hooks.emit("agent:end", {
@@ -7325,25 +7405,34 @@ class GatewayRunner:
         last_tool = [None]  # Mutable container for tracking in closure
         last_progress_msg = [None]  # Track last message for dedup
         repeat_count = [0]  # How many times the same message repeated
+        tool_activity_lines: list[str] = []
         
         def progress_callback(event_type: str, tool_name: str = None, preview: str = None, args: dict = None, **kwargs):
             """Callback invoked by agent on tool lifecycle events."""
-            if not progress_queue:
+            if event_type not in ("tool.started", "tool.completed"):
                 return
 
-            # Only act on tool.started events (ignore tool.completed, reasoning.available, etc.)
-            if event_type not in ("tool.started",):
+            if event_type == "tool.completed":
+                duration = float(kwargs.get("duration") or 0.0)
+                is_error = bool(kwargs.get("is_error"))
+                status_icon = "❌" if is_error else "✅"
+                if duration > 0:
+                    activity_msg = f"{status_icon} {tool_name} ({duration:.1f}s)"
+                else:
+                    activity_msg = f"{status_icon} {tool_name}"
+                if activity_msg not in tool_activity_lines:
+                    tool_activity_lines.append(activity_msg)
                 return
 
+            # tool.started
             # "new" mode: only report when tool changes
             if progress_mode == "new" and tool_name == last_tool[0]:
                 return
             last_tool[0] = tool_name
-            
-            # Build progress message with primary argument preview
+
             from agent.display import get_tool_emoji
             emoji = get_tool_emoji(tool_name, default="⚙️")
-            
+
             # Verbose mode: show detailed arguments, respects tool_preview_length
             if progress_mode == "verbose":
                 if args:
@@ -7359,12 +7448,12 @@ class GatewayRunner:
                     msg = f"{emoji} {tool_name}: \"{preview}\""
                 else:
                     msg = f"{emoji} {tool_name}..."
-                progress_queue.put(msg)
+                if msg not in tool_activity_lines:
+                    tool_activity_lines.append(msg)
+                if progress_queue:
+                    progress_queue.put(msg)
                 return
-            
-            # "all" / "new" modes: short preview, respects tool_preview_length
-            # config (defaults to 40 chars when unset to keep gateway messages
-            # compact — unlike CLI spinners, these persist as permanent messages).
+
             if preview:
                 from agent.display import get_tool_preview_max_len
                 _pl = get_tool_preview_max_len()
@@ -7374,6 +7463,10 @@ class GatewayRunner:
                 msg = f"{emoji} {tool_name}: \"{preview}\""
             else:
                 msg = f"{emoji} {tool_name}..."
+            if msg not in tool_activity_lines:
+                tool_activity_lines.append(msg)
+            if not progress_queue:
+                return
             
             # Dedup: collapse consecutive identical progress messages.
             # Common with execute_code where models iterate with the same
@@ -7655,8 +7748,8 @@ class GatewayRunner:
                 if _plat_streaming is None
                 else bool(_plat_streaming)
             )
-            _want_stream_deltas = _streaming_enabled
-            _want_interim_messages = interim_assistant_messages_enabled
+            _want_stream_deltas = _streaming_enabled and source.platform != Platform.FEISHU
+            _want_interim_messages = interim_assistant_messages_enabled and source.platform != Platform.FEISHU
             _want_interim_consumer = _want_interim_messages
             if _want_stream_deltas or _want_interim_consumer:
                 try:
@@ -7755,7 +7848,10 @@ class GatewayRunner:
 
             # Per-message state — callbacks and reasoning config change every
             # turn and must not be baked into the cached agent constructor.
-            agent.tool_progress_callback = progress_callback if tool_progress_enabled else None
+            # Keep tool activity collection enabled even when live progress
+            # messages are turned off; the callback itself checks whether a
+            # progress queue exists before emitting editable status messages.
+            agent.tool_progress_callback = progress_callback
             agent.step_callback = _step_callback_sync if _hooks_ref.loaded_hooks else None
             agent.stream_delta_callback = _stream_delta_cb
             agent.interim_assistant_callback = _interim_assistant_cb if _want_interim_messages else None
@@ -7953,11 +8049,15 @@ class GatewayRunner:
             _last_prompt_toks = 0
             _input_toks = 0
             _output_toks = 0
+            _cache_read_toks = 0
+            _cache_write_toks = 0
             _agent = agent_holder[0]
             if _agent and hasattr(_agent, "context_compressor"):
                 _last_prompt_toks = getattr(_agent.context_compressor, "last_prompt_tokens", 0)
                 _input_toks = getattr(_agent, "session_prompt_tokens", 0)
                 _output_toks = getattr(_agent, "session_completion_tokens", 0)
+                _cache_read_toks = getattr(_agent, "session_cache_read_tokens", 0)
+                _cache_write_toks = getattr(_agent, "session_cache_write_tokens", 0)
             _resolved_model = getattr(_agent, "model", None) if _agent else None
 
             if not final_response:
@@ -7967,10 +8067,13 @@ class GatewayRunner:
                     "messages": result.get("messages", []),
                     "api_calls": result.get("api_calls", 0),
                     "tools": tools_holder[0] or [],
+                    "tool_activity": list(tool_activity_lines),
                     "history_offset": len(agent_history),
                     "last_prompt_tokens": _last_prompt_toks,
                     "input_tokens": _input_toks,
                     "output_tokens": _output_toks,
+                    "cache_read_tokens": _cache_read_toks,
+                    "cache_write_tokens": _cache_write_toks,
                     "model": _resolved_model,
                 }
             
@@ -8053,6 +8156,7 @@ class GatewayRunner:
             return {
                 "final_response": final_response,
                 "last_reasoning": result.get("last_reasoning"),
+                "tool_activity": list(tool_activity_lines),
                 "messages": result_holder[0].get("messages", []) if result_holder[0] else [],
                 "api_calls": result_holder[0].get("api_calls", 0) if result_holder[0] else 0,
                 "tools": tools_holder[0] or [],
@@ -8060,6 +8164,8 @@ class GatewayRunner:
                 "last_prompt_tokens": _last_prompt_toks,
                 "input_tokens": _input_toks,
                 "output_tokens": _output_toks,
+                "cache_read_tokens": _cache_read_toks,
+                "cache_write_tokens": _cache_write_toks,
                 "model": _resolved_model,
                 "session_id": effective_session_id,
                 "response_previewed": result.get("response_previewed", False),
