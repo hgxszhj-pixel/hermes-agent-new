@@ -3,7 +3,7 @@
 When an agent is running, the base adapter's Level 1 guard in
 handle_message() intercepts all incoming messages and queues them as
 pending.  Certain commands (/stop, /new, /reset, /approve, /deny,
-/status) must bypass this guard and be dispatched directly to the gateway
+/status, /queue) must bypass this guard and be dispatched directly to the gateway
 runner — otherwise they are queued as user text and either:
   - leak into the conversation as agent input (/stop, /new), or
   - deadlock (/approve, /deny — agent blocks on Event.wait)
@@ -174,6 +174,25 @@ class TestCommandBypassActiveSession:
         )
         assert any("handled:background" in r for r in adapter.sent_responses), (
             "/background response was not sent back to the user"
+        )
+
+    @pytest.mark.asyncio
+    async def test_queue_bypasses_guard(self):
+        """/queue must bypass so the runner can queue without interrupting."""
+        adapter = _make_adapter()
+        sk = _session_key()
+        adapter._active_sessions[sk] = asyncio.Event()
+
+        await adapter.handle_message(_make_event("/queue follow up"))
+
+        assert sk not in adapter._pending_messages, (
+            "/queue was queued by the base adapter instead of being dispatched"
+        )
+        assert not adapter._active_sessions[sk].is_set(), (
+            "/queue should not set the active-session interrupt event"
+        )
+        assert any("handled:queue" in r for r in adapter.sent_responses), (
+            "/queue response was not sent back to the user"
         )
 
 

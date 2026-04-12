@@ -6,10 +6,13 @@ after the agent finishes its current task — not silently dropped.
 """
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from gateway.config import GatewayConfig
 from gateway.run import _dequeue_pending_event
 from gateway.platforms.base import (
     BasePlatformAdapter,
@@ -18,6 +21,7 @@ from gateway.platforms.base import (
     PlatformConfig,
     Platform,
 )
+from gateway.session import SessionEntry, SessionSource, build_session_key
 
 
 # ---------------------------------------------------------------------------
@@ -40,6 +44,75 @@ class _StubAdapter(BasePlatformAdapter):
 
     async def get_chat_info(self, chat_id):
         return {"id": chat_id, "type": "dm"}
+
+
+def _make_source(chat_id: str = "c1", user_id: str = "u1") -> SessionSource:
+    return SessionSource(
+        platform=Platform.TELEGRAM,
+        user_id=user_id,
+        chat_id=chat_id,
+        user_name="tester",
+        chat_type="dm",
+    )
+
+
+def _make_runner(adapter: _StubAdapter | None = None):
+    from gateway.run import GatewayRunner
+
+    adapter = adapter or _StubAdapter()
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(
+        platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")}
+    )
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner._voice_mode = {}
+    runner.hooks = SimpleNamespace(emit=AsyncMock(), loaded_hooks=False)
+    runner.session_store = MagicMock()
+    runner.session_store.get_or_create_session.return_value = SessionEntry(
+        session_key=build_session_key(_make_source()),
+        session_id="sess-1",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+    )
+    runner.session_store.load_transcript.return_value = []
+    runner.session_store.has_any_sessions.return_value = True
+    runner.session_store.append_to_transcript = MagicMock()
+    runner.session_store.rewrite_transcript = MagicMock()
+    runner._running_agents = {}
+    runner._running_agents_ts = {}
+    runner._pending_messages = {}
+    runner._pending_approvals = {}
+    runner._session_db = None
+    runner._reasoning_config = None
+    runner._provider_routing = {}
+    runner._fallback_model = None
+    runner._show_reasoning = False
+    runner._draining = False
+    runner._is_user_authorized = lambda _source: True
+    runner._set_session_env = lambda _context: None
+    runner._queue_during_drain_enabled = lambda: False
+    runner._status_action_gerund = lambda: "restarting"
+    runner._run_agent = AsyncMock(
+        return_value={
+            "final_response": "ok",
+            "messages": [],
+            "tools": [],
+            "history_offset": 0,
+            "last_prompt_tokens": 0,
+        }
+    )
+    return runner, adapter
+
+
+def _make_gateway_event(text: str) -> MessageEvent:
+    return MessageEvent(
+        text=text,
+        message_type=MessageType.TEXT,
+        source=_make_source(),
+        message_id="m1",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -184,3 +257,58 @@ class TestQueueConsumptionAfterCompletion:
 
         retrieved = adapter.get_pending_message(session_key)
         assert retrieved.text == "third"
+
+
+class TestGatewayQueueCommand:
+    @pytest.mark.asyncio
+    async def test_queue_command_while_busy_queues_without_interrupt(self):
+        runner, adapter = _make_runner()
+        source = _make_source()
+        session_key = build_session_key(source)
+        running_agent = SimpleNamespace(
+            interrupt=MagicMock(),
+            get_activity_summary=lambda: {
+                "seconds_since_activity": 0,
+                "last_activity_desc": "waiting",
+                "api_call_count": 1,
+                "max_iterations": 90,
+            },
+        )
+        runner._running_agents[session_key] = running_agent
+        runner._running_agents_ts[session_key] = datetime.now().timestamp()
+
+        event = MessageEvent(
+            text="/queue follow up",
+            message_type=MessageType.TEXT,
+            source=source,
+            message_id="q-busy",
+        )
+
+        result = await runner._handle_message(event)
+
+        assert result == "Queued for the next turn."
+        running_agent.interrupt.assert_not_called()
+        assert session_key in adapter._pending_messages
+        assert adapter._pending_messages[session_key].text == "follow up"
+
+    @pytest.mark.asyncio
+    async def test_queue_command_while_idle_forwards_only_payload(self, monkeypatch):
+        import gateway.run as gateway_run
+
+        runner, _adapter = _make_runner()
+        event = _make_gateway_event("/queue follow up")
+
+        monkeypatch.setattr(
+            gateway_run,
+            "_resolve_runtime_agent_kwargs",
+            lambda: {"api_key": "***"},
+        )
+        monkeypatch.setattr(
+            "agent.model_metadata.get_model_context_length",
+            lambda *_args, **_kwargs: 100_000,
+        )
+
+        result = await runner._handle_message(event)
+
+        assert result == "ok"
+        assert runner._run_agent.call_args.kwargs["message"] == "follow up"
