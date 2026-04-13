@@ -81,6 +81,7 @@ from agent.error_classifier import classify_api_error, FailoverReason
 from agent.prompt_builder import (
     DEFAULT_AGENT_IDENTITY, PLATFORM_HINTS,
     MEMORY_GUIDANCE, SESSION_SEARCH_GUIDANCE, SKILLS_GUIDANCE,
+    REASONING_EFFORT_GUIDANCE, format_reasoning_effort_status,
     build_nous_subscription_prompt,
 )
 from agent.model_metadata import (
@@ -581,6 +582,7 @@ class AIAgent:
         thinking_callback: callable = None,
         reasoning_callback: callable = None,
         clarify_callback: callable = None,
+        reasoning_update_callback: callable = None,
         step_callback: callable = None,
         stream_delta_callback: callable = None,
         interim_assistant_callback: callable = None,
@@ -731,6 +733,7 @@ class AIAgent:
         self.thinking_callback = thinking_callback
         self.reasoning_callback = reasoning_callback
         self.clarify_callback = clarify_callback
+        self.reasoning_update_callback = reasoning_update_callback
         self.step_callback = step_callback
         self.stream_delta_callback = stream_delta_callback
         self.interim_assistant_callback = interim_assistant_callback
@@ -3131,6 +3134,9 @@ class AIAgent:
             tool_guidance.append(SESSION_SEARCH_GUIDANCE)
         if "skill_manage" in self.valid_tool_names:
             tool_guidance.append(SKILLS_GUIDANCE)
+        if "reasoning_effort" in self.valid_tool_names:
+            tool_guidance.append(REASONING_EFFORT_GUIDANCE)
+            tool_guidance.append(format_reasoning_effort_status(self.reasoning_config))
         if tool_guidance:
             prompt_parts.append(" ".join(tool_guidance))
 
@@ -6914,6 +6920,8 @@ class AIAgent:
                 choices=function_args.get("choices"),
                 callback=self.clarify_callback,
             )
+        elif function_name == "reasoning_effort":
+            return self._apply_reasoning_effort(function_args)
         elif function_name == "delegate_task":
             from tools.delegate_tool import delegate_task as _delegate_task
             return _delegate_task(
@@ -6931,6 +6939,48 @@ class AIAgent:
                 session_id=self.session_id or "",
                 enabled_tools=list(self.valid_tool_names) if self.valid_tool_names else None,
             )
+
+    def _apply_reasoning_effort(self, function_args: dict) -> str:
+        """Apply a runtime reasoning-effort update for the active agent."""
+        from tools.reasoning_effort_tool import reasoning_effort_tool as _reasoning_effort_tool
+
+        def _callback(parsed_config, *, level: str, persist: bool = False):
+            current_config = self.reasoning_config if isinstance(self.reasoning_config, dict) else None
+            no_change = current_config == parsed_config
+            persisted = False
+            if persist and self.reasoning_update_callback:
+                persisted = bool(self.reasoning_update_callback(level, parsed_config))
+            if not no_change:
+                self.reasoning_config = parsed_config
+                self._cached_system_prompt = None
+            enabled = parsed_config.get("enabled") is not False
+            message = (
+                f"Reasoning effort already at {level}"
+                if no_change
+                else f"Reasoning effort set to {level}"
+            )
+            message += " and saved." if persisted else " for this run."
+            return {
+                "success": True,
+                "level": level,
+                "enabled": enabled,
+                "reasoning_config": parsed_config,
+                "persisted": persisted,
+                "no_change": no_change,
+                "message": message,
+            }
+
+        return _reasoning_effort_tool(
+            level=function_args.get("level", ""),
+            persist=function_args.get("persist", False),
+            callback=_callback,
+        )
+
+    def _invoke_single_tool(self, function_name: str, function_args: dict, effective_task_id: str, tool_call_id: str | None = None) -> str:
+        """Testable wrapper for invoking a single tool with agent-level interception."""
+        if function_name == "reasoning_effort":
+            return self._apply_reasoning_effort(function_args)
+        return self._execute_single_tool(function_name, function_args, effective_task_id, tool_call_id=tool_call_id)
 
     def _execute_tool_calls_concurrent(self, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0) -> None:
         """Execute multiple tool calls concurrently using a thread pool.
@@ -7010,7 +7060,7 @@ class AIAgent:
         for tc, name, args in parsed_calls:
             if self.tool_progress_callback:
                 try:
-                    preview = _build_tool_preview(name, args)
+                    preview = _build_tool_preview(name, args, current_reasoning_config=self.reasoning_config)
                     self.tool_progress_callback("tool.started", name, preview, args)
                 except Exception as cb_err:
                     logging.debug(f"Tool progress callback error: {cb_err}")
@@ -7197,7 +7247,11 @@ class AIAgent:
 
             if self.tool_progress_callback:
                 try:
-                    preview = _build_tool_preview(function_name, function_args)
+                    preview = _build_tool_preview(
+                        function_name,
+                        function_args,
+                        current_reasoning_config=self.reasoning_config,
+                    )
                     self.tool_progress_callback("tool.started", function_name, preview, function_args)
                 except Exception as cb_err:
                     logging.debug(f"Tool progress callback error: {cb_err}")
@@ -7282,6 +7336,11 @@ class AIAgent:
                 tool_duration = time.time() - tool_start_time
                 if self._should_emit_quiet_tool_messages():
                     self._vprint(f"  {_get_cute_tool_message_impl('clarify', function_args, tool_duration, result=function_result)}")
+            elif function_name == "reasoning_effort":
+                function_result = self._apply_reasoning_effort(function_args)
+                tool_duration = time.time() - tool_start_time
+                if self._should_emit_quiet_tool_messages():
+                    self._vprint(f"  {_get_cute_tool_message_impl('reasoning_effort', function_args, tool_duration, result=function_result)}")
             elif function_name == "delegate_task":
                 from tools.delegate_tool import delegate_task as _delegate_task
                 tasks_arg = function_args.get("tasks")
