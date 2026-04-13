@@ -531,6 +531,28 @@ class TestGetTextAuxiliaryClient:
         call_kwargs = mock_openai.call_args
         assert call_kwargs.kwargs["api_key"] == "or-key"
 
+    def test_openrouter_auto_uses_configured_main_model(self):
+        """Configured OpenRouter main models should not be replaced by the aux default."""
+        calls = []
+
+        def _fake_resolve(provider, model=None, *args, **kwargs):
+            calls.append((provider, model, kwargs))
+            return MagicMock(), model
+
+        with (
+            patch("agent.auxiliary_client.resolve_provider_client", side_effect=_fake_resolve),
+        ):
+            client, model = _resolve_auto(
+                main_runtime={
+                    "provider": "openrouter",
+                    "model": "anthropic/claude-sonnet-4.6",
+                }
+            )
+
+        assert client is not None
+        assert model == "anthropic/claude-sonnet-4.6"
+        assert calls == [("openrouter", "anthropic/claude-sonnet-4.6", {"api_mode": None})]
+
     def test_nous_takes_priority_over_codex(self, monkeypatch, codex_auth_dir):
         with patch("agent.auxiliary_client._read_nous_auth") as mock_nous, \
              patch("agent.auxiliary_client.OpenAI") as mock_openai:
