@@ -24,6 +24,8 @@ class TestCmdStatus:
             ai_observe_me = False
             ai_observe_others = True
             write_frequency = "async"
+            session_strategy = "per-session"
+            context_tokens = 800
 
             def resolve_session_name(self):
                 return "hermes"

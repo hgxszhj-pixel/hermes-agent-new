@@ -28,6 +28,8 @@ Usage:
     hermes honcho peer --reasoning LEVEL   # Set dialectic reasoning level
     hermes honcho mode                     # Show current memory mode
     hermes honcho mode [hybrid|honcho|local]  # Set memory mode
+    hermes honcho strategy                 # Show session strategy
+    hermes honcho strategy [per-session|per-directory|per-repo|global]  # Set session strategy
     hermes honcho tokens                   # Show token budget settings
     hermes honcho tokens --context N       # Set session.context() token cap
     hermes honcho tokens --dialectic N     # Set dialectic result char cap
