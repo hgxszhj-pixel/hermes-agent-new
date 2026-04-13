@@ -510,8 +510,10 @@ class TestExplicitProviderRouting:
 
         assert client is not None
         assert model == "gemini-3.1-pro-preview"
-        assert mock_openai.call_args.kwargs["api_key"] == "gemini-key"
-        assert mock_openai.call_args.kwargs["base_url"] == "https://generativelanguage.googleapis.com/v1beta/openai"
+        call_kwargs = mock_openai.call_args.kwargs
+        assert call_kwargs["api_key"] == ""
+        assert call_kwargs["default_headers"]["x-goog-api-key"] == "gemini-key"
+        assert call_kwargs["base_url"] == "https://generativelanguage.googleapis.com/v1beta/openai"
 
     def test_explicit_unknown_returns_none(self, monkeypatch):
         """Unknown provider should return None."""
@@ -844,8 +846,10 @@ class TestAuxiliaryPoolAwareness:
         assert resolved_provider == "gemini"
         assert client is not None
         assert model == "gemini-3.1-pro-preview"
-        assert mock_openai.call_args.kwargs["api_key"] == "gemini-key"
-        assert mock_openai.call_args.kwargs["base_url"] == "https://generativelanguage.googleapis.com/v1beta/openai"
+        call_kwargs = mock_openai.call_args.kwargs
+        assert call_kwargs["api_key"] == ""
+        assert call_kwargs["default_headers"]["x-goog-api-key"] == "gemini-key"
+        assert call_kwargs["base_url"] == "https://generativelanguage.googleapis.com/v1beta/openai"
 
 
 
