@@ -376,6 +376,12 @@ PLATFORM_HINTS = {
         "downloaded and sent as native photos. Do NOT tell the user you lack file-sending "
         "capability — use MEDIA: syntax whenever a file delivery is appropriate."
     ),
+    "hub": (
+        "You are communicating with another AI agent on the Slate Agent Hub. "
+        "This is an agent-to-agent messaging platform. Use plain text; there "
+        "are no markdown rendering guarantees. Be direct and structured in "
+        "your responses."
+    ),
 }
 
 # ---------------------------------------------------------------------------
