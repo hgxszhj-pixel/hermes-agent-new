@@ -910,6 +910,12 @@ class AIAgent:
                     }
                 elif "portal.qwen.ai" in effective_base.lower():
                     client_kwargs["default_headers"] = _qwen_portal_headers()
+                elif "generativelanguage.googleapis.com" in effective_base.lower():
+                    # Gemini uses x-goog-api-key; suppress the OpenAI SDK's
+                    # automatic Authorization: Bearer header to avoid HTTP 400
+                    # "Multiple authentication credentials received".
+                    client_kwargs["default_headers"] = {"x-goog-api-key": api_key}
+                    client_kwargs["api_key"] = "PLACEHOLDER"
             else:
                 # No explicit creds — use the centralized provider router
                 from agent.auxiliary_client import resolve_provider_client
@@ -4635,6 +4641,11 @@ class AIAgent:
             self._client_kwargs["default_headers"] = {"User-Agent": "KimiCLI/1.30.0"}
         elif "portal.qwen.ai" in normalized:
             self._client_kwargs["default_headers"] = _qwen_portal_headers()
+        elif "generativelanguage.googleapis.com" in normalized:
+            self._client_kwargs["default_headers"] = {
+                "x-goog-api-key": self._client_kwargs.get("api_key", ""),
+            }
+            self._client_kwargs["api_key"] = "PLACEHOLDER"
         else:
             self._client_kwargs.pop("default_headers", None)
 
