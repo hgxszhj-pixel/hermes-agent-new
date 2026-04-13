@@ -316,6 +316,36 @@ logger = logging.getLogger(__name__)
 _AGENT_PENDING_SENTINEL = object()
 
 
+def _reconfigure_stream_utf8(handler: logging.StreamHandler) -> None:
+    """Best-effort UTF-8 stream reconfigure for Windows consoles."""
+    stream = getattr(handler, "stream", None)
+    if stream is None:
+        return
+    try:
+        stream.reconfigure(encoding="utf-8")
+    except AttributeError:
+        pass
+
+
+def _install_bootstrap_stderr_handler() -> Optional[logging.Handler]:
+    """Install a temporary UTF-8 stderr handler for early startup logs."""
+    if sys.platform != "win32":
+        return None
+
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers:
+        if isinstance(handler, logging.StreamHandler):
+            _reconfigure_stream_utf8(handler)
+            return None
+
+    handler = logging.StreamHandler()
+    _reconfigure_stream_utf8(handler)
+    handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    handler._hermes_bootstrap_stderr = True  # type: ignore[attr-defined]
+    root_logger.addHandler(handler)
+    return handler
+
+
 def _resolve_runtime_agent_kwargs() -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances."""
     from hermes_cli.runtime_provider import (
@@ -8783,6 +8813,8 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                  Useful for systemd services to avoid restart-loop deadlocks
                  when the previous process hasn't fully exited yet.
     """
+    bootstrap_stderr = _install_bootstrap_stderr_handler()
+
     # ── Duplicate-instance guard ──────────────────────────────────────
     # Prevent two gateways from running under the same HERMES_HOME.
     # The PID file is scoped to HERMES_HOME, so future multi-profile
@@ -8863,6 +8895,9 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # Idempotent, so repeated calls from AIAgent.__init__ won't duplicate.
     from hermes_logging import setup_logging
     setup_logging(hermes_home=_hermes_home, mode="gateway")
+    if bootstrap_stderr is not None:
+        logging.getLogger().removeHandler(bootstrap_stderr)
+        bootstrap_stderr.close()
 
     # Optional stderr handler — level driven by -v/-q flags on the CLI.
     # verbosity=None (-q/--quiet): no stderr output
@@ -8874,6 +8909,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
 
         _stderr_level = {0: logging.WARNING, 1: logging.INFO}.get(verbosity, logging.DEBUG)
         _stderr_handler = logging.StreamHandler()
+        _reconfigure_stream_utf8(_stderr_handler)
         _stderr_handler.setLevel(_stderr_level)
         _stderr_handler.setFormatter(RedactingFormatter('%(levelname)s %(name)s: %(message)s'))
         logging.getLogger().addHandler(_stderr_handler)
