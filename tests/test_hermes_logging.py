@@ -35,6 +35,14 @@ def _reset_logging_state():
             h.close()
         else:
             pre_existing.append(h)
+    # Reset child logger levels that AIAgent.__init__ or cli.py may have set
+    # to ERROR in a previous test within the same xdist worker.
+    _QUIET_LOGGERS = ("tools", "run_agent", "trajectory_compressor", "cron", "hermes_cli")
+    saved_levels = {}
+    for name in _QUIET_LOGGERS:
+        lg = logging.getLogger(name)
+        saved_levels[name] = lg.level
+        lg.setLevel(logging.NOTSET)
     # Ensure the record factory is installed (it's idempotent).
     hermes_logging._install_session_record_factory()
     yield
@@ -43,6 +51,9 @@ def _reset_logging_state():
         if h not in pre_existing:
             root.removeHandler(h)
             h.close()
+    # Restore child logger levels.
+    for name, lvl in saved_levels.items():
+        logging.getLogger(name).setLevel(lvl)
     hermes_logging._logging_initialized = False
     hermes_logging.clear_session_context()
 
