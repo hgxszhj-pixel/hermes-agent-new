@@ -254,6 +254,11 @@ _cached_allow_private_urls: Optional[bool] = None
 _cached_agent_browser: Optional[str] = None
 _agent_browser_resolved = False
 
+# Lightpanda engine support — cached like _get_cloud_provider().
+# agent-browser v0.25.3+ supports ``--engine lightpanda`` natively.
+_cached_browser_engine: Optional[str] = None
+_browser_engine_resolved = False
+
 
 def _get_cloud_provider() -> Optional[CloudBrowserProvider]:
     """Return the configured cloud browser provider, or None for local mode.
@@ -358,6 +363,110 @@ def _allow_private_urls() -> bool:
     except Exception as e:
         logger.debug("Could not read allow_private_urls from config: %s", e)
     return _cached_allow_private_urls
+
+
+def _get_browser_engine() -> str:
+    """Return the configured browser engine (``auto``, ``lightpanda``, or ``chrome``).
+
+    Reads ``config["browser"]["engine"]`` once and caches the result.
+    Falls back to the ``AGENT_BROWSER_ENGINE`` env var, then ``auto``.
+
+    ``auto`` means: don't pass ``--engine`` at all (agent-browser defaults to
+    Chrome).  ``lightpanda`` or ``chrome`` are forwarded as
+    ``--engine <value>`` to agent-browser v0.25.3+.
+
+    Lightpanda is 1.3–5.8× faster on navigation but returns placeholder PNGs
+    for screenshots (no graphical rendering engine).
+    """
+    global _cached_browser_engine, _browser_engine_resolved
+    if _browser_engine_resolved:
+        return _cached_browser_engine
+
+    _browser_engine_resolved = True
+    _cached_browser_engine = "auto"  # safe default
+
+    # Config file takes priority
+    try:
+        from hermes_cli.config import read_raw_config
+        cfg = read_raw_config()
+        val = cfg.get("browser", {}).get("engine")
+        if val and str(val).strip():
+            _cached_browser_engine = str(val).strip().lower()
+    except Exception as e:
+        logger.debug("Could not read browser.engine from config: %s", e)
+
+    # Fall back to env var (only if config didn't set a value)
+    if _cached_browser_engine == "auto":
+        env_val = os.environ.get("AGENT_BROWSER_ENGINE", "").strip().lower()
+        if env_val:
+            _cached_browser_engine = env_val
+
+    # Validate: agent-browser only accepts "chrome" and "lightpanda".
+    _VALID_ENGINES = {"auto", "lightpanda", "chrome"}
+    if _cached_browser_engine not in _VALID_ENGINES:
+        logger.warning(
+            "Unknown browser engine %r (valid: %s), falling back to 'auto'",
+            _cached_browser_engine, ", ".join(sorted(_VALID_ENGINES)),
+        )
+        _cached_browser_engine = "auto"
+
+    return _cached_browser_engine
+
+
+def _should_inject_engine(engine: str) -> bool:
+    """Return True when the engine flag should be added to agent-browser commands.
+
+    Only inject ``--engine`` for non-cloud, non-camofox local sessions where
+    the engine is explicitly set (not ``auto``).
+    """
+    if engine == "auto":
+        return False
+    if _is_camofox_mode():
+        return False
+    return _is_local_mode()
+
+
+def _needs_lightpanda_fallback(engine: str, command: str, result: Dict[str, Any]) -> bool:
+    """Check if a Lightpanda result should trigger an automatic Chrome fallback.
+
+    Returns True when:
+    - The engine is lightpanda AND
+    - The command failed, OR
+    - A snapshot came back empty/suspiciously short, OR
+    - A screenshot returned but is likely the Lightpanda placeholder PNG
+    """
+    if engine != "lightpanda":
+        return False
+
+    # Explicit failure
+    if not result.get("success"):
+        return True
+
+    data = result.get("data", {})
+
+    if command == "snapshot":
+        snap = data.get("snapshot", "")
+        # Empty or near-empty snapshots indicate Lightpanda couldn't render
+        if not snap or len(snap.strip()) < 20:
+            return True
+
+    if command == "screenshot":
+        # Lightpanda returns a placeholder PNG with its panda logo.
+        # The placeholder is typically very small (<5 KB) compared to a real
+        # Chromium screenshot.  Also check for known marker text in the result.
+        path = data.get("path", "")
+        if path:
+            try:
+                size = os.path.getsize(path)
+                # Real screenshots are typically 50 KB+; Lightpanda placeholder is ~2-3 KB
+                if size < 8192:
+                    logger.debug("Lightpanda screenshot is suspiciously small (%d bytes), "
+                                 "triggering Chrome fallback", size)
+                    return True
+            except OSError:
+                return True  # file doesn't exist or can't be read
+
+    return False
 
 
 def _socket_safe_tmpdir() -> str:
@@ -969,6 +1078,7 @@ def _run_browser_command(
     command: str,
     args: List[str] = None,
     timeout: Optional[int] = None,
+    engine_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Run an agent-browser CLI command using our pre-created Browserbase session.
@@ -979,6 +1089,8 @@ def _run_browser_command(
         args: Additional arguments for the command
         timeout: Command timeout in seconds.  ``None`` reads
                  ``browser.command_timeout`` from config (default 30s).
+        engine_override: Force a specific engine for this invocation (used by
+                         Lightpanda→Chrome fallback).  ``None`` reads from config.
         
     Returns:
         Parsed JSON response from agent-browser
@@ -1027,7 +1139,15 @@ def _run_browser_command(
     # Only the synthetic npx fallback needs to expand into multiple argv items.
     cmd_prefix = ["npx", "agent-browser"] if browser_cmd == "npx agent-browser" else [browser_cmd]
 
-    cmd_parts = cmd_prefix + backend_args + [
+    # Engine selection — inject ``--engine <engine>`` for local mode when
+    # explicitly configured (Lightpanda or Chrome).  Cloud/CDP/Camofox modes
+    # ignore this since the engine is decided by the remote provider.
+    effective_engine = engine_override or _get_browser_engine()
+    engine_args: List[str] = []
+    if _should_inject_engine(effective_engine):
+        engine_args = ["--engine", effective_engine]
+
+    cmd_parts = cmd_prefix + engine_args + backend_args + [
         "--json",
         command
     ] + args
@@ -1133,9 +1253,10 @@ def _run_browser_command(
                         logger.warning("snapshot returned empty content. "
                                        "Possible stale daemon or CDP connection issue. "
                                        "returncode=%s", returncode)
-                return parsed
+                result = parsed
             except json.JSONDecodeError:
                 raw = stdout_text[:2000]
+                non_json_error = f"Non-JSON output from agent-browser for '{command}': {raw}"
                 logger.warning("browser '%s' returned non-JSON output (rc=%s): %s",
                                command, returncode, raw[:500])
 
@@ -1151,30 +1272,51 @@ def _run_browser_command(
                             "browser 'screenshot' recovered file from non-JSON output: %s",
                             recovered_path,
                         )
-                        return {
+                        result = {
                             "success": True,
                             "data": {
                                 "path": recovered_path,
                                 "raw": raw,
                             },
                         }
-
-                return {
-                    "success": False,
-                    "error": f"Non-JSON output from agent-browser for '{command}': {raw}"
-                }
-        
-        # Check for errors
-        if returncode != 0:
+                    else:
+                        result = {
+                            "success": False,
+                            "error": non_json_error,
+                        }
+                else:
+                    result = {"success": False, "error": non_json_error}
+        elif returncode != 0:
+            # Check for errors (no stdout)
             error_msg = stderr.strip() if stderr else f"Command failed with code {returncode}"
             logger.warning("browser '%s' failed (rc=%s): %s", command, returncode, error_msg[:300])
-            return {"success": False, "error": error_msg}
-        
-        return {"success": True, "data": {}}
+            result = {"success": False, "error": error_msg}
+        else:
+            result = {"success": True, "data": {}}
         
     except Exception as e:
         logger.warning("browser '%s' exception: %s", command, e, exc_info=True)
-        return {"success": False, "error": str(e)}
+        result = {"success": False, "error": str(e)}
+
+    # ── Lightpanda → Chrome automatic fallback ──────────────────────────
+    # If the engine was lightpanda and the result looks empty/broken,
+    # transparently retry with Chrome.  Only attempt fallback once
+    # (engine_override prevents infinite recursion).
+    if (engine_override is None
+            and _needs_lightpanda_fallback(effective_engine, command, result)):
+        logger.warning(
+            "Lightpanda fallback: '%s' produced unusable result, retrying with Chrome "
+            "(success=%s, data_keys=%s)",
+            command, result.get("success"),
+            list(result.get("data", {}).keys()) if isinstance(result.get("data"), dict) else "N/A",
+        )
+        fallback_result = _run_browser_command(
+            task_id, command, args, timeout, engine_override="chrome",
+        )
+        fallback_result["_lightpanda_fallback"] = True
+        return fallback_result
+
+    return result
 
 
 def _extract_relevant_content(
@@ -1925,7 +2067,16 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
         # Prune old screenshots (older than 24 hours) to prevent unbounded disk growth
         _cleanup_old_screenshots(screenshots_dir, max_age_hours=24)
         
-        # Take screenshot using agent-browser
+        # Take screenshot using agent-browser.
+        # Lightpanda has no graphical renderer — screenshots are always a
+        # placeholder PNG.  Pre-route to Chrome so vision analysis gets a
+        # real screenshot.
+        vision_engine_override: Optional[str] = None
+        if _get_browser_engine() == "lightpanda" and _should_inject_engine("lightpanda"):
+            logger.debug("browser_vision: pre-routing screenshot to Chrome "
+                         "(Lightpanda has no graphical renderer)")
+            vision_engine_override = "chrome"
+
         screenshot_args = []
         if annotate:
             screenshot_args.append("--annotate")
@@ -1935,6 +2086,7 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
             effective_task_id, 
             "screenshot", 
             screenshot_args,
+            engine_override=vision_engine_override,
         )
         
         if not result.get("success"):
