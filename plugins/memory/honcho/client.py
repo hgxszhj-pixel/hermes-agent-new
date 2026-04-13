@@ -219,7 +219,7 @@ class HonchoClientConfig:
     ai_observe_me: bool = True
     ai_observe_others: bool = True
     # Session resolution
-    session_strategy: str = "per-directory"
+    session_strategy: str = "per-session"
     session_peer_prefix: bool = False
     sessions: dict[str, str] = field(default_factory=dict)
     # Raw global config for anything else consumers need
@@ -343,7 +343,7 @@ class HonchoClientConfig:
         # sessionStrategy / sessionPeerPrefix: host first, root fallback
         session_strategy = (
             host_block.get("sessionStrategy")
-            or raw.get("sessionStrategy", "per-directory")
+            or raw.get("sessionStrategy", "per-session")
         )
         host_prefix = host_block.get("sessionPeerPrefix")
         session_peer_prefix = (

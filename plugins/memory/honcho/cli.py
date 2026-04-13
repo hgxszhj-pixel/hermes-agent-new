@@ -440,11 +440,27 @@ def cmd_setup(args) -> None:
     if new_recall in ("hybrid", "context", "tools"):
         hermes_host["recallMode"] = new_recall
 
-    # --- 7. Session strategy ---
-    current_strat = hermes_host.get("sessionStrategy") or cfg.get("sessionStrategy", "per-directory")
+    # --- 7. Context token budget ---
+    current_ctx_tokens = str(hermes_host.get("contextTokens") or cfg.get("contextTokens") or "800")
+    print("\n  Context token budget:")
+    print("    Max tokens of Honcho context auto-injected per turn.")
+    print("    Lower = less context bloat, higher = more recall detail.")
+    print("    800 is a safe default. Set to 0 to disable auto-injection entirely.")
+    new_ctx_tokens = _prompt("Context tokens", default=current_ctx_tokens)
+    try:
+        val = int(new_ctx_tokens)
+        if val > 0:
+            hermes_host["contextTokens"] = val
+        elif val == 0:
+            hermes_host["contextTokens"] = 0
+    except (ValueError, TypeError):
+        hermes_host["contextTokens"] = 800
+
+    # --- 8. Session strategy ---
+    current_strat = hermes_host.get("sessionStrategy") or cfg.get("sessionStrategy", "per-session")
     print("\n  Session strategy:")
-    print("    per-directory -- one session per working directory (default)")
-    print("    per-session   -- new Honcho session each run")
+    print("    per-session   -- each run starts clean, Honcho recalls via tools (recommended)")
+    print("    per-directory -- reuses session per dir, prior context auto-injected each run")
     print("    per-repo      -- one session per git repository")
     print("    global        -- single session across all directories")
     new_strat = _prompt("Session strategy", default=current_strat)
