@@ -23,12 +23,26 @@ Design:
 - Frozen snapshot pattern: system prompt is stable, tool responses show live state
 """
 
-import fcntl
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
+
+_HAS_FCNTL = _fcntl is not None
+_HAS_MSVCRT = _msvcrt is not None
+_WINDOWS_LOCK_RETRY_ATTEMPTS = 100
+_WINDOWS_LOCK_RETRY_DELAY_SECONDS = 0.1
 import json
 import logging
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from hermes_constants import get_hermes_home
@@ -140,17 +154,55 @@ class MemoryStore:
         """Acquire an exclusive file lock for read-modify-write safety.
 
         Uses a separate .lock file so the memory file itself can still be
-        atomically replaced via os.replace().
+        atomically replaced via os.replace(). On Unix we use flock(); on
+        Windows we use msvcrt.locking() against the lock file with retries.
         """
         lock_path = path.with_suffix(path.suffix + ".lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = open(lock_path, "w")
+        lock_file = open(lock_path, "a+b")
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if _HAS_FCNTL:
+                _fcntl.flock(lock_file, _fcntl.LOCK_EX)
+            elif _HAS_MSVCRT:
+                MemoryStore._acquire_windows_lock(lock_file, lock_path)
+            else:
+                raise RuntimeError("No supported file locking backend is available for memory_tool.")
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            fd.close()
+            try:
+                if _HAS_FCNTL:
+                    _fcntl.flock(lock_file, _fcntl.LOCK_UN)
+                elif _HAS_MSVCRT:
+                    MemoryStore._release_windows_lock(lock_file)
+            except OSError:
+                pass
+            lock_file.close()
+
+    @staticmethod
+    def _acquire_windows_lock(lock_file, lock_path: Path):
+        """Acquire a Windows file lock, retrying briefly for concurrent writers."""
+        lock_file.seek(0)
+        lock_file.write(b"0")
+        lock_file.flush()
+        lock_file.seek(0)
+
+        last_error = None
+        for _ in range(_WINDOWS_LOCK_RETRY_ATTEMPTS):
+            try:
+                _msvcrt.locking(lock_file.fileno(), _msvcrt.LK_LOCK, 1)
+                return
+            except OSError as exc:
+                last_error = exc
+                time.sleep(_WINDOWS_LOCK_RETRY_DELAY_SECONDS)
+                lock_file.seek(0)
+
+        raise TimeoutError(f"Timed out acquiring memory lock for {lock_path}") from last_error
+
+    @staticmethod
+    def _release_windows_lock(lock_file):
+        """Release the Windows file lock if it was successfully acquired."""
+        lock_file.seek(0)
+        _msvcrt.locking(lock_file.fileno(), _msvcrt.LK_UNLCK, 1)
 
     @staticmethod
     def _path_for(target: str) -> Path:
