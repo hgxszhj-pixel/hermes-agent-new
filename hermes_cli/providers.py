@@ -136,6 +136,12 @@ HERMES_OVERLAYS: Dict[str, HermesOverlay] = {
         transport="openai_chat",
         base_url_env_var="XIAOMI_BASE_URL",
     ),
+    "qiniu": HermesOverlay(
+        transport="openai_chat",
+        extra_env_vars=("QINIU_API_KEY",),
+        base_url_override="https://api.qnaigc.com/v1",
+        base_url_env_var="QINIU_BASE_URL",
+    ),
 }
 
 
@@ -251,6 +257,7 @@ _LABEL_OVERRIDES: Dict[str, str] = {
     "openai-codex": "OpenAI Codex",
     "copilot-acp": "GitHub Copilot ACP",
     "xiaomi": "Xiaomi MiMo",
+    "qiniu": "Qiniu",
     "local": "Local endpoint",
 }
 
