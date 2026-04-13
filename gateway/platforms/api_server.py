@@ -693,7 +693,48 @@ class APIServerAdapter(BasePlatformAdapter):
             import queue as _q
             _stream_q: _q.Queue = _q.Queue()
 
-            def _on_delta(delta):
+            class _ThinkFilter:
+                def __init__(self, target_q):
+                    self.target_q = target_q
+                    self.in_think = False
+                    self.buf = ""
+                
+                def put(self, chunk: str, suppressed: bool):
+                    if not suppressed:
+                        if self.buf:
+                            self.buf = ""
+                        self.target_q.put(chunk)
+                        return
+                        
+                    self.buf += chunk
+                    while True:
+                        if not self.in_think:
+                            idx = self.buf.find("<think>")
+                            if idx != -1:
+                                self.in_think = True
+                                self.target_q.put("<think>")
+                                self.buf = self.buf[idx + 7:]
+                                continue
+                            else:
+                                if len(self.buf) > 6:
+                                    self.buf = self.buf[-6:]
+                                break
+                        else:
+                            idx = self.buf.find("</think>")
+                            if idx != -1:
+                                self.in_think = False
+                                self.target_q.put(self.buf[:idx + 8])
+                                self.buf = self.buf[idx + 8:]
+                                continue
+                            else:
+                                if len(self.buf) > 7:
+                                    self.target_q.put(self.buf[:-7])
+                                    self.buf = self.buf[-7:]
+                                break
+
+            _filter = _ThinkFilter(_stream_q)
+
+            def _on_delta(delta, suppressed=False):
                 # Filter out None — the agent fires stream_delta_callback(None)
                 # to signal the CLI display to close its response box before
                 # tool execution, but the SSE writer uses None as end-of-stream
@@ -702,7 +743,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 # the final answer after tool calls.  The SSE loop detects
                 # completion via agent_task.done() instead.
                 if delta is not None:
-                    _stream_q.put(delta)
+                    _filter.put(delta, suppressed)
 
             def _on_tool_progress(event_type, name, preview, args, **kwargs):
                 """Send tool progress as a separate SSE event.
@@ -1769,6 +1810,421 @@ class APIServerAdapter(BasePlatformAdapter):
                 self._run_streams_created.pop(run_id, None)
 
     # ------------------------------------------------------------------
+    # Workspace API — direct filesystem + git, no LLM
+    # Routes: /ws/{repo}/tree, /ws/{repo}/file, /ws/{repo}/git/*
+    # ------------------------------------------------------------------
+
+    def _ws_find_repo(self, repo: str) -> "str | None":
+        """Find the workspace directory for a repo name.
+        Searches /workspaces/{any_user}/{repo} first (preferred convention),
+        then legacy paths like /root/{repo}.
+        """
+        import os
+        # Check HERMES_WORKSPACE_DIR or /workspaces/<any_user>/<repo> — preferred convention
+        workspaces_root = os.environ.get("HERMES_WORKSPACE_DIR", "/workspaces")
+        if os.path.isdir(workspaces_root):
+            try:
+                for entry in sorted(os.scandir(workspaces_root), key=lambda e: e.name):
+                    if entry.is_dir():
+                        candidate = os.path.join(entry.path, repo)
+                        if os.path.isdir(candidate):
+                            return candidate
+            except PermissionError:
+                pass
+        # Legacy / fallback paths
+        candidates = [
+            f"/root/{repo}",
+            f"/workspace/{repo}",
+            f"/workspaces/{repo}",
+            f"/home/ubuntu/{repo}",
+            f"/home/user/{repo}",
+            os.path.expanduser(f"~/{repo}"),
+        ]
+        for p in candidates:
+            if os.path.isdir(p):
+                return p
+        return None
+
+    async def _ws_run(self, cmd: list, cwd: str) -> "tuple[int, str, str]":
+        """Run a shell command asynchronously, return (returncode, stdout, stderr)."""
+        import asyncio
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, cwd=cwd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        return proc.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace")
+
+    async def _handle_ws_init(self, request: "web.Request") -> "web.Response":
+        """POST /ws/{repo}/init — clone repo or pull latest."""
+        import os, json as _json
+        repo = request.match_info["repo"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        url = body.get("url", "")
+        branch = body.get("branch", "main")
+
+        workspace = self._ws_find_repo(repo)
+        if workspace:
+            rc, out, err = await self._ws_run(["git", "pull", "--rebase", "origin", branch], workspace)
+            return web.json_response({"status": "ok", "action": "pulled", "path": workspace, "output": out.strip(), "error": err.strip() if rc else None})
+        else:
+            if not url:
+                return web.json_response({"status": "error", "message": "Repo not found and no clone URL provided"}, status=404)
+            # Extract username from GitHub URL: https://github.com/{owner}/{repo}.git
+            owner = "user"
+            if "github.com/" in url:
+                parts = url.split("github.com/")[-1].split("/")
+                if len(parts) >= 1:
+                    owner = parts[0]
+            workspaces_root = os.environ.get("HERMES_WORKSPACE_DIR", "/workspaces")
+            dest_dir = f"{workspaces_root}/{owner}"
+            os.makedirs(dest_dir, exist_ok=True)
+            dest = f"{dest_dir}/{repo}"
+            rc, out, err = await self._ws_run(["git", "clone", "--branch", branch, url, dest], dest_dir)
+            if rc == 0:
+                return web.json_response({"status": "ok", "action": "cloned", "path": dest})
+            return web.json_response({"status": "error", "message": err.strip()}, status=500)
+
+    async def _handle_ws_tree(self, request: "web.Request") -> "web.Response":
+        """GET /ws/{repo}/tree?path= — list directory contents (one level)."""
+        import os
+        repo = request.match_info["repo"]
+        rel = request.rel_url.query.get("path", "")
+
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response({"status": "error", "message": f"Workspace for '{repo}' not found"}, status=404)
+
+        target = os.path.join(workspace, rel) if rel else workspace
+        if not os.path.isdir(target):
+            return web.json_response({"status": "error", "message": "Path is not a directory"}, status=400)
+
+        entries = []
+        try:
+            for entry in sorted(os.scandir(target), key=lambda e: (not e.is_dir(), e.name.lower())):
+                if entry.name.startswith(".git") and entry.name != ".gitignore":
+                    continue
+                rel_path = os.path.relpath(entry.path, workspace)
+                entries.append({"name": entry.name, "path": rel_path, "type": "dir" if entry.is_dir() else "file"})
+        except PermissionError as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=403)
+
+        return web.json_response({"status": "ok", "path": rel, "entries": entries})
+
+    async def _handle_ws_file_get(self, request: "web.Request") -> "web.Response":
+        """GET /ws/{repo}/file?path= — read file content."""
+        import os
+        repo = request.match_info["repo"]
+        rel = request.rel_url.query.get("path", "")
+        if not rel:
+            return web.json_response({"status": "error", "message": "path query param required"}, status=400)
+
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response({"status": "error", "message": f"Workspace for '{repo}' not found"}, status=404)
+
+        abs_path = os.path.realpath(os.path.join(workspace, rel))
+        if not abs_path.startswith(os.path.realpath(workspace)):
+            return web.json_response({"status": "error", "message": "Path traversal not allowed"}, status=403)
+
+        if not os.path.isfile(abs_path):
+            return web.json_response({"status": "error", "message": "File not found"}, status=404)
+
+        try:
+            with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            return web.json_response({"status": "ok", "path": rel, "content": content})
+        except Exception as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=500)
+
+    async def _handle_ws_file_post(self, request: "web.Request") -> "web.Response":
+        """POST /ws/{repo}/file — write file content. Body: {path, content}."""
+        import os
+        repo = request.match_info["repo"]
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response({"status": "error", "message": f"Workspace for '{repo}' not found"}, status=404)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body"}, status=400)
+
+        rel = body.get("path", "")
+        content = body.get("content", "")
+        if not rel:
+            return web.json_response({"status": "error", "message": "path required"}, status=400)
+
+        abs_path = os.path.realpath(os.path.join(workspace, rel))
+        if not abs_path.startswith(os.path.realpath(workspace)):
+            return web.json_response({"status": "error", "message": "Path traversal not allowed"}, status=403)
+
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        try:
+            with open(abs_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            # Bust the Sylang symbols cache so the next /symbols call is fresh
+            self._ws_symbols_cache.pop(repo, None)
+            return web.json_response({"status": "ok", "path": rel, "written": True})
+        except Exception as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=500)
+
+    async def _handle_ws_git_status(self, request: "web.Request") -> "web.Response":
+        """GET /ws/{repo}/git/status — git status + ahead/behind."""
+        repo = request.match_info["repo"]
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response({"status": "error", "message": f"Workspace for '{repo}' not found"}, status=404)
+
+        rc, out, _ = await self._ws_run(["git", "status", "--porcelain"], workspace)
+        changed = []
+        for line in out.splitlines():
+            if len(line) >= 3:
+                code = line[:2].strip()
+                path = line[3:]
+                changed.append({"path": path, "status": code[0] if code else "?"})
+
+        rc2, rev, _ = await self._ws_run(["git", "rev-list", "--count", "--left-right", "@{u}...HEAD"], workspace)
+        ahead, behind = 0, 0
+        if rc2 == 0 and "\t" in rev:
+            b, a = rev.strip().split("\t")
+            behind, ahead = int(b or 0), int(a or 0)
+
+        return web.json_response({"status": "ok", "changed": changed, "ahead": ahead, "behind": behind})
+
+    async def _handle_ws_git_commit(self, request: "web.Request") -> "web.Response":
+        """POST /ws/{repo}/git/commit — stage all + commit. Body: {message}."""
+        repo = request.match_info["repo"]
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response({"status": "error", "message": f"Workspace for '{repo}' not found"}, status=404)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
+
+        message = body.get("message", "").strip()
+        if not message:
+            return web.json_response({"status": "error", "message": "commit message required"}, status=400)
+
+        await self._ws_run(["git", "add", "-A"], workspace)
+        rc, out, err = await self._ws_run(["git", "commit", "-m", message], workspace)
+        if rc == 0:
+            # extract SHA
+            sha = ""
+            for line in out.splitlines():
+                if "]" in line:
+                    parts = line.split("]")
+                    sha = parts[0].split()[-1] if parts else ""
+                    break
+            return web.json_response({"status": "ok", "sha": sha, "output": out.strip()})
+        return web.json_response({"status": "error", "message": err.strip() or out.strip()}, status=500)
+
+    async def _handle_ws_git_push(self, request: "web.Request") -> "web.Response":
+        """POST /ws/{repo}/git/push — git push origin HEAD."""
+        repo = request.match_info["repo"]
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response({"status": "error", "message": f"Workspace for '{repo}' not found"}, status=404)
+
+        rc, out, err = await self._ws_run(["git", "push", "origin", "HEAD"], workspace)
+        if rc == 0:
+            return web.json_response({"status": "ok", "output": out.strip() or err.strip()})
+        return web.json_response({"status": "error", "message": err.strip()}, status=500)
+
+    async def _handle_ws_git_pull(self, request: "web.Request") -> "web.Response":
+        """POST /ws/{repo}/git/pull — git pull --rebase."""
+        repo = request.match_info["repo"]
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response({"status": "error", "message": f"Workspace for '{repo}' not found"}, status=404)
+
+        rc, out, err = await self._ws_run(["git", "pull", "--rebase", "origin", "HEAD"], workspace)
+        if rc == 0:
+            return web.json_response({"status": "ok", "output": out.strip()})
+        return web.json_response({"status": "error", "message": err.strip()}, status=500)
+
+    async def _handle_ws_git_pr(self, request: "web.Request") -> "web.Response":
+        """POST /ws/{repo}/git/pr — gh pr create. Body: {title, body?, base?}."""
+        repo = request.match_info["repo"]
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response({"status": "error", "message": f"Workspace for '{repo}' not found"}, status=404)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
+
+        title = body.get("title", "").strip()
+        pr_body = body.get("body", "")
+        base = body.get("base", "main")
+        if not title:
+            return web.json_response({"status": "error", "message": "title required"}, status=400)
+
+        cmd = ["gh", "pr", "create", "--title", title, "--body", pr_body, "--base", base]
+        rc, out, err = await self._ws_run(cmd, workspace)
+        if rc == 0:
+            pr_url = out.strip().splitlines()[-1] if out.strip() else ""
+            return web.json_response({"status": "ok", "pr_url": pr_url})
+        return web.json_response({"status": "error", "message": err.strip()}, status=500)
+
+    # ------------------------------------------------------------------
+    # Sylang workspace symbols — batch file delivery for hermes web app
+    # Routes: GET /ws/{repo}/symbols
+    #         POST /ws/{repo}/symbols/invalidate
+    # ------------------------------------------------------------------
+
+    _ws_symbols_cache: "dict[str, tuple[float, dict]]" = {}
+    _WS_SYMBOLS_TTL = 300  # 5 minutes
+
+    _SYLANG_EXTS = frozenset({
+        '.req', '.agt', '.blk', '.fml', '.fun', '.haz', '.ifc', '.itm',
+        '.ple', '.sam', '.seq', '.sgl', '.smd', '.spec', '.spr', '.tst',
+        '.ucd', '.vcf', '.vml', '.fta', '.flr',
+    })
+    _SYLANG_IGNORED = frozenset({
+        '.git', 'node_modules', '.next', 'dist', '.turbo', '.cache', '__pycache__',
+    })
+
+    def _walk_sylang_files(self, workspace: str) -> "list[dict]":
+        """Walk workspace directory tree and return [{path, content}] for all Sylang files.
+
+        path is relative to workspace root. Depth-limited to 8 levels.
+        """
+        import os
+        results: list[dict] = []
+
+        def walk(directory: str, depth: int) -> None:
+            if depth > 8:
+                return
+            try:
+                with os.scandir(directory) as it:
+                    for entry in it:
+                        if entry.name in self._SYLANG_IGNORED:
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            walk(entry.path, depth + 1)
+                        elif entry.is_file(follow_symlinks=False):
+                            _, ext = os.path.splitext(entry.name)
+                            if ext in self._SYLANG_EXTS:
+                                try:
+                                    with open(entry.path, 'r', encoding='utf-8', errors='replace') as f:
+                                        content = f.read()
+                                    rel = os.path.relpath(entry.path, workspace).replace(os.sep, '/')
+                                    results.append({'path': rel, 'content': content})
+                                except OSError:
+                                    pass
+            except (PermissionError, OSError):
+                pass
+
+        walk(workspace, 0)
+        return results
+
+    async def _handle_ws_symbols(self, request: "web.Request") -> "web.Response":
+        """GET /ws/{repo}/symbols — batch-delivers all Sylang file contents.
+
+        Returns: { files: [{path, content}], fileCount: int, cachedAt: int }
+        - path  : relative to workspace root, forward-slash separated
+        - content: raw UTF-8 text of the file
+        - cachedAt: Unix epoch milliseconds of when this snapshot was taken
+
+        Results are cached for 5 minutes. The cache is invalidated when any
+        file is written via POST /ws/{repo}/file or POST /ws/{repo}/symbols/invalidate.
+        """
+        import asyncio, time
+        repo = request.match_info["repo"]
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response(
+                {"status": "error", "message": f"Workspace for '{repo}' not found"},
+                status=404,
+            )
+
+        now = time.time()
+        cached = self._ws_symbols_cache.get(repo)
+        if cached and (now - cached[0]) < self._WS_SYMBOLS_TTL:
+            return web.json_response(cached[1])
+
+        # Walk + read files in a thread (blocking I/O)
+        loop = asyncio.get_event_loop()
+        files = await loop.run_in_executor(None, self._walk_sylang_files, workspace)
+
+        result = {
+            "files": files,
+            "fileCount": len(files),
+            "cachedAt": int(now * 1000),
+        }
+        self._ws_symbols_cache[repo] = (now, result)
+        logger.info("[ws/symbols] %s: delivered %d Sylang files", repo, len(files))
+        return web.json_response(result)
+
+    async def _handle_ws_symbols_invalidate(self, request: "web.Request") -> "web.Response":
+        """POST /ws/{repo}/symbols/invalidate — bust the symbols cache for a repo."""
+        repo = request.match_info["repo"]
+        self._ws_symbols_cache.pop(repo, None)
+        return web.json_response({"status": "ok", "repo": repo})
+
+    async def _handle_ws_git_log(self, request: "web.Request") -> "web.Response":
+        """GET /ws/{repo}/git/log?limit=50 — commit history."""
+        repo = request.match_info["repo"]
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response({"status": "error", "message": f"Workspace for '{repo}' not found"}, status=404)
+
+        limit = int(request.rel_url.query.get("limit", "50"))
+        # Use null byte as delimiter — safe, never appears in commit text
+        SEP = "\x00"
+        fmt = f"%H{SEP}%h{SEP}%an{SEP}%ae{SEP}%aI{SEP}%s{SEP}%P"
+        rc, out, err = await self._ws_run(["git", "log", f"--format={fmt}", f"-n{limit}"], workspace)
+        if rc != 0:
+            return web.json_response({"status": "error", "message": err.strip()}, status=500)
+
+        commits = []
+        for line in out.strip().splitlines():
+            if not line.strip():
+                continue
+            parts = line.split(SEP, 6)
+            if len(parts) >= 6:
+                commits.append({
+                    "hash": parts[0],
+                    "shortHash": parts[1],
+                    "author": parts[2],
+                    "email": parts[3],
+                    "date": parts[4],
+                    "message": parts[5],
+                    "parents": parts[6].split() if len(parts) > 6 and parts[6] else [],
+                })
+        return web.json_response({"status": "ok", "commits": commits})
+
+    async def _handle_ws_git_files(self, request: "web.Request") -> "web.Response":
+        """GET /ws/{repo}/git/files?commit=<hash> — files changed in a commit."""
+        repo = request.match_info["repo"]
+        workspace = self._ws_find_repo(repo)
+        if not workspace:
+            return web.json_response({"status": "error", "message": f"Workspace for '{repo}' not found"}, status=404)
+
+        commit_hash = request.rel_url.query.get("commit", "HEAD")
+        rc, out, err = await self._ws_run(
+            ["git", "diff-tree", "--no-commit-id", "-r", "--name-status", commit_hash], workspace
+        )
+        if rc != 0:
+            return web.json_response({"status": "error", "message": err.strip()}, status=500)
+
+        files = []
+        status_map = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed"}
+        for line in out.strip().splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) >= 2:
+                files.append({"status": status_map.get(parts[0][0], parts[0]), "path": parts[-1]})
+        return web.json_response({"status": "ok", "files": files})
+
+    # ------------------------------------------------------------------
     # BasePlatformAdapter interface
     # ------------------------------------------------------------------
 
@@ -1801,6 +2257,21 @@ class APIServerAdapter(BasePlatformAdapter):
             # Structured event streaming
             self._app.router.add_post("/v1/runs", self._handle_runs)
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
+            # Workspace API — direct filesystem + git (no LLM, fast)
+            self._app.router.add_post("/ws/{repo}/init", self._handle_ws_init)
+            self._app.router.add_get("/ws/{repo}/tree", self._handle_ws_tree)
+            self._app.router.add_get("/ws/{repo}/file", self._handle_ws_file_get)
+            self._app.router.add_post("/ws/{repo}/file", self._handle_ws_file_post)
+            self._app.router.add_get("/ws/{repo}/git/status", self._handle_ws_git_status)
+            self._app.router.add_post("/ws/{repo}/git/commit", self._handle_ws_git_commit)
+            self._app.router.add_post("/ws/{repo}/git/push", self._handle_ws_git_push)
+            self._app.router.add_post("/ws/{repo}/git/pull", self._handle_ws_git_pull)
+            self._app.router.add_post("/ws/{repo}/git/pr", self._handle_ws_git_pr)
+            self._app.router.add_get("/ws/{repo}/git/log", self._handle_ws_git_log)
+            self._app.router.add_get("/ws/{repo}/git/files", self._handle_ws_git_files)
+            # Sylang symbol graph — batch file delivery (no LLM, fast)
+            self._app.router.add_get("/ws/{repo}/symbols", self._handle_ws_symbols)
+            self._app.router.add_post("/ws/{repo}/symbols/invalidate", self._handle_ws_symbols_invalidate)
             # Start background sweep to clean up orphaned (unconsumed) run streams
             sweep_task = asyncio.create_task(self._sweep_orphaned_runs())
             try:

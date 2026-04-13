@@ -1,46 +1,46 @@
-FROM ghcr.io/astral-sh/uv:0.11.6-python3.13-trixie@sha256:b3c543b6c4f23a5f2df22866bd7857e5d304b67a564f4feab6ac22044dde719b AS uv_source
-FROM tianon/gosu:1.19-trixie@sha256:3b176695959c71e123eb390d427efc665eeb561b1540e82679c15e992006b8b9 AS gosu_source
-FROM debian:13.4
+FROM python:3.12-slim
 
-# Disable Python stdout buffering to ensure logs are printed immediately
-ENV PYTHONUNBUFFERED=1
+# Install system dependencies — no playwright, no nodejs, no ffmpeg
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        gcc \
+        libffi-dev \
+        ripgrep \
+        curl \
+        git \
+        supervisor \
+    && rm -rf /var/lib/apt/lists/*
 
-# Store Playwright browsers outside the volume mount so the build-time
-# install survives the /opt/data volume overlay at runtime.
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/hermes/.playwright
-
-# Install system dependencies in one layer, clear APT cache
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-        build-essential nodejs npm python3 ripgrep ffmpeg gcc python3-dev libffi-dev procps && \
-    rm -rf /var/lib/apt/lists/*
-
-# Non-root user for runtime; UID can be overridden via HERMES_UID at runtime
-RUN useradd -u 10000 -m -d /opt/data hermes
-
-COPY --chmod=0755 --from=gosu_source /gosu /usr/local/bin/
-COPY --chmod=0755 --from=uv_source /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
+# Install filebrowser binary (static Go binary — no runtime deps)
+RUN ARCH=$(dpkg --print-architecture) && \
+    case "$ARCH" in \
+        amd64) FB_ARCH="linux-amd64" ;; \
+        arm64) FB_ARCH="linux-arm64" ;; \
+        *) echo "Unsupported arch: $ARCH" && exit 1 ;; \
+    esac && \
+    curl -fsSL "https://github.com/filebrowser/filebrowser/releases/download/v2.32.0/${FB_ARCH}-filebrowser.tar.gz" \
+    | tar -xz -C /usr/local/bin filebrowser && \
+    chmod +x /usr/local/bin/filebrowser
 
 COPY . /opt/hermes
 WORKDIR /opt/hermes
 
-# Install Node dependencies and Playwright as root (--with-deps needs apt)
-RUN npm install --prefer-offline --no-audit && \
-    npx playwright install --with-deps chromium --only-shell && \
-    cd /opt/hermes/scripts/whatsapp-bridge && \
-    npm install --prefer-offline --no-audit && \
-    npm cache clean --force
+# Install hermes with only the extras needed for this deployment:
+#   a2a — A2A SDK + uvicorn server
+#   mcp — MCP tool support
+# Playwright, nodejs, ffmpeg, homeassistant skipped to keep image lean (<1GB)
+RUN pip install --no-cache-dir -e ".[a2a,mcp]"
 
-# Hand ownership to hermes user, then install Python deps in a virtualenv
-RUN chown -R hermes:hermes /opt/hermes
-USER hermes
+# Supervisor config — manages hermes gateway + A2A server + filebrowser
+COPY docker/supervisord.conf /etc/supervisor/conf.d/hermes.conf
 
-RUN uv venv && \
-    uv pip install --no-cache-dir -e ".[all]"
-
-USER root
+# Entrypoint
 RUN chmod +x /opt/hermes/docker/entrypoint.sh
 
 ENV HERMES_HOME=/opt/data
-VOLUME [ "/opt/data" ]
-ENTRYPOINT [ "/opt/hermes/docker/entrypoint.sh" ]
+VOLUME ["/opt/data"]
+
+# hermes API (OpenAI-compatible) | A2A server | filebrowser UI
+EXPOSE 8642 9000 8080
+
+ENTRYPOINT ["/opt/hermes/docker/entrypoint.sh"]
