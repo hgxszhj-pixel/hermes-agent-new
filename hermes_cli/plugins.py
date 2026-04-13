@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 from hermes_constants import get_hermes_home
+from hermes_cli.commands import COMMAND_REGISTRY, CommandDef, rebuild_lookups
 from utils import env_var_enabled
 
 try:
@@ -263,6 +264,63 @@ class PluginContext:
         self._manager._hooks.setdefault(hook_name, []).append(callback)
         logger.debug("Plugin %s registered hook: %s", self.manifest.name, hook_name)
 
+    def register_command(
+        self,
+        name: str,
+        handler: Callable,
+        description: str = "",
+        *,
+        aliases: tuple[str, ...] | list[str] = (),
+        args_hint: str = "",
+        subcommands: tuple[str, ...] | list[str] = (),
+        cli_only: bool = False,
+        gateway_only: bool = False,
+        gateway_config_gate: str | None = None,
+        category: str = "Plugins",
+    ) -> None:
+        """Register a plugin-provided slash command."""
+        command_name = name.strip().lstrip("/").lower()
+        if not command_name:
+            raise ValueError("Plugin command name cannot be empty")
+
+        normalized_aliases = tuple(
+            alias.strip().lstrip("/").lower() for alias in aliases if alias and alias.strip()
+        )
+        normalized_subcommands = tuple(
+            sub.strip() for sub in subcommands if sub and sub.strip()
+        )
+
+        self._manager._plugin_commands[command_name] = handler
+        for alias in normalized_aliases:
+            self._manager._plugin_commands[alias] = handler
+
+        existing = next((cmd for cmd in COMMAND_REGISTRY if cmd.name == command_name), None)
+        if existing is None:
+            COMMAND_REGISTRY.append(
+                CommandDef(
+                    name=command_name,
+                    description=description or f"Plugin command: {command_name}",
+                    category=category,
+                    aliases=normalized_aliases,
+                    args_hint=args_hint,
+                    subcommands=normalized_subcommands,
+                    cli_only=cli_only,
+                    gateway_only=gateway_only,
+                    gateway_config_gate=gateway_config_gate,
+                )
+            )
+        else:
+            existing.description = description or f"Plugin command: {command_name}"
+            existing.category = category
+            existing.aliases = normalized_aliases
+            existing.args_hint = args_hint
+            existing.subcommands = normalized_subcommands
+            existing.cli_only = cli_only
+            existing.gateway_only = gateway_only
+            existing.gateway_config_gate = gateway_config_gate
+        rebuild_lookups()
+        logger.debug("Plugin %s registered command: %s", self.manifest.name, command_name)
+
 
 # ---------------------------------------------------------------------------
 # PluginManager
@@ -275,6 +333,7 @@ class PluginManager:
         self._plugins: Dict[str, LoadedPlugin] = {}
         self._hooks: Dict[str, List[Callable]] = {}
         self._plugin_tool_names: Set[str] = set()
+        self._plugin_commands: Dict[str, Callable] = {}
         self._cli_commands: Dict[str, dict] = {}
         self._context_engine = None  # Set by a plugin via register_context_engine()
         self._discovered: bool = False
@@ -646,3 +705,10 @@ def get_plugin_toolsets() -> List[tuple]:
         result.append((ts_key, label, desc))
 
     return result
+
+
+def get_plugin_command_handler(name: str) -> Callable | None:
+    """Return a plugin slash-command handler by canonical name or alias."""
+    if not name:
+        return None
+    return get_plugin_manager()._plugin_commands.get(name.strip().lstrip("/").lower())
