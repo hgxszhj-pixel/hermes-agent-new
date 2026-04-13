@@ -597,7 +597,7 @@ def cmd_status(args) -> None:
     print(f"\nHoncho status{profile_label}\n" + "─" * 40)
     if profile != "default":
         print(f"  Profile:        {profile}")
-    print(f"  Host:           {hcfg.host}")
+    print(f"  Host block:     {hcfg.host}  (key in honcho.json → hosts)")
     print(f"  Enabled:        {hcfg.enabled}")
     print(f"  API key:        {masked}")
     print(f"  Workspace:      {hcfg.workspace_id}")
