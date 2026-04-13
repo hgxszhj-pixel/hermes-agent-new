@@ -758,6 +758,31 @@ class TestAuxiliaryPoolAwareness:
         assert call_kwargs["base_url"] == "https://api.githubcopilot.com"
         assert call_kwargs["default_headers"]["Editor-Version"]
 
+    def test_resolve_provider_client_custom_proxy_url_does_not_wrap_codex(self):
+        with patch("agent.auxiliary_client.OpenAI") as mock_openai:
+            client, model = resolve_provider_client(
+                "custom",
+                model="gpt-5.3-codex",
+                explicit_base_url="https://proxy.example.com/api.openai.com/v1",
+                explicit_api_key="sk-test",
+            )
+
+        from agent.auxiliary_client import CodexAuxiliaryClient
+
+        assert not isinstance(client, CodexAuxiliaryClient)
+        assert model == "gpt-5.3-codex"
+        assert mock_openai.call_args.kwargs["base_url"] == "https://proxy.example.com/api.openai.com/v1"
+
+    def test_auxiliary_max_tokens_param_custom_proxy_url_uses_max_tokens(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com/api.openai.com/v1")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+        with patch("agent.auxiliary_client._read_nous_auth", return_value=None), \
+             patch("agent.auxiliary_client._read_codex_access_token", return_value=None):
+            result = auxiliary_max_tokens_param(1024)
+
+        assert result == {"max_tokens": 1024}
+
     def test_copilot_responses_api_model_wrapped_in_codex_client(self, monkeypatch):
         """Copilot GPT-5+ models (needing Responses API) are wrapped in CodexAuxiliaryClient."""
         monkeypatch.delenv("GITHUB_TOKEN", raising=False)
