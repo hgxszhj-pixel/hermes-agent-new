@@ -84,6 +84,7 @@ rl = [
   "uvicorn[standard]>=0.24.0,<1",
   "wandb>=0.15.0,<1",
 ]
+hindsight = ["hindsight-client>=0.4.22"]
 yc-bench = ["yc-bench @ git+https://github.com/collinear-ai/yc-bench.git ; python_version >= '3.12'"]
 all = [
   "hermes-agent[modal]",
@@ -109,6 +110,7 @@ all = [
   "hermes-agent[feishu]",
   "hermes-agent[mistral]",
   "hermes-agent[web]",
+  "hermes-agent[hindsight]",
 ]
 
 [project.scripts]
