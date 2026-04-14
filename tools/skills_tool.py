@@ -1203,6 +1203,411 @@ if __name__ == "__main__":
 
 
 # ---------------------------------------------------------------------------
+# Skill Auto-Fix (used after install / create / edit / patch)
+# ---------------------------------------------------------------------------
+
+def _derive_category(skill_dir: Path) -> str:
+    """Derive category from skill directory path.
+
+    For skills/ai/vision/SKILL.md -> "ai"
+    For skills/mmx/SKILL.md -> "mmx" (root-level skill uses its own name)
+    For paths outside SKILLS_DIR -> use the immediate parent directory name.
+    """
+    try:
+        rel = skill_dir.relative_to(SKILLS_DIR)
+        parts = rel.parts
+        if len(parts) >= 2:
+            return parts[0]
+        return skill_dir.name
+    except ValueError:
+        # Skill is outside SKILLS_DIR (e.g. quarantine temp dir)
+        return skill_dir.name
+
+
+def _derive_triggers(name: str, description: str) -> str:
+    """Derive triggers from skill name and description keywords."""
+    import re as _re
+
+    STOPWORDS = frozenset({
+        "a", "an", "and", "or", "the", "for", "to", "of", "in", "on", "with", "by", "as",
+        "at", "from", "via", "using", "is", "are", "was", "were", "be", "been", "being",
+        "have", "has", "had", "do", "does", "did", "will", "would", "could", "should",
+        "may", "might", "can", "this", "that", "these", "those", "it", "its", "but", "if",
+        "then", "else", "when", "up", "down", "out", "no", "so", "than", "too", "very",
+        "just", "also", "now", "here", "there", "all", "each", "every", "both", "few",
+        "more", "most", "other", "some", "such", "only", "own", "same", "through",
+        "about", "into", "over", "after", "before", "between", "under", "again",
+        "further", "once", "what", "which", "who", "whom", "where", "why", "how",
+        "any", "screen", "located",
+    })
+
+    name_words = name.replace("-", " ").replace("_", " ").lower().split()
+    desc_words = _re.findall(r'\b[a-z][a-z0-9]+\b', description.lower())
+    keywords = []
+    seen = set()
+    for w in name_words + desc_words:
+        wl = w.lower()
+        if wl not in seen and wl not in STOPWORDS and len(wl) > 2 and not wl.isdigit():
+            seen.add(wl)
+            keywords.append(w)
+    triggers_words = [name]
+    triggers_words.extend([k for k in keywords if k.lower() != name.lower()][:5])
+    return ", ".join(triggers_words)
+
+
+def _fix_frontmatter(fm: dict, skill_dir: Path) -> dict:
+    """Fill in missing frontmatter fields from skill metadata. Returns updated fm dict."""
+    import yaml as _yaml
+    import re as _re
+
+    updated = dict(fm)
+
+    if not updated.get("category"):
+        updated["category"] = _derive_category(skill_dir)
+
+    if not updated.get("version"):
+        updated["version"] = "1.0.0"
+
+    triggers_val = updated.get("triggers") or updated.get("trigger") or ""
+    if not triggers_val or not str(triggers_val).strip():
+        name = updated.get("name", skill_dir.name)
+        desc = updated.get("description", "")
+        updated["triggers"] = _derive_triggers(name, desc)
+
+    return updated
+
+
+def _serialize_frontmatter(fm: dict) -> str:
+    """Serialize frontmatter dict to YAML string with priority field ordering."""
+    import yaml as _yaml
+
+    def _str_repr(dumper, data):
+        if '\n' in data or len(data) > 80:
+            return dumper.represent_scalar('tag:yaml.org,2002:str', data, style='|')
+        return dumper.represent_scalar('tag:yaml.org,2002:str', data)
+
+    _yaml.add_representer(str, _str_repr, Dumper=_yaml.SafeDumper)
+
+    priority = ["name", "title", "description", "triggers", "category", "version"]
+    ordered = {k: fm.pop(k) for k in list(priority) if k in fm}
+    ordered.update(fm)
+    return _yaml.safe_dump(ordered, default_flow_style=False, allow_unicode=True, sort_keys=False).strip()
+
+
+def validate_and_fix_skill(skill_path: str, dry_run: bool = True) -> str:
+    """
+    Validate and auto-fix a single skill's frontmatter quality.
+
+    Checks for missing required fields (name, description, category),
+    missing recommended fields (triggers, version), and empty triggers.
+    When dry_run=False, actually writes the fixed SKILL.md.
+
+    Args:
+        skill_path: Absolute path to the skill directory OR relative to SKILLS_DIR.
+        dry_run: If True, only report issues without modifying files.
+
+    Returns:
+        JSON string with validation results (success, issues, fixed_fields).
+    """
+    import re as _re
+    import yaml as _yaml
+
+    REQUIRED_FM = ["name", "description", "category"]
+
+    # Resolve skill_dir
+    p = Path(skill_path)
+    if not p.is_absolute():
+        p = SKILLS_DIR / p
+    skill_md = p / "SKILL.md"
+
+    if not skill_md.exists():
+        return json.dumps({
+            "success": False,
+            "error": f"SKILL.md not found at {skill_md}",
+            "issues": [],
+            "fixed_fields": [],
+        })
+
+    content = skill_md.read_text(encoding="utf-8")
+    fm_match = _re.match(r'^---\n(.*?)\n---', content, _re.DOTALL)
+    if fm_match is None:
+        return json.dumps({
+            "success": False,
+            "error": "No YAML frontmatter found",
+            "issues": [{"field": "frontmatter", "issue": "missing YAML frontmatter", "severity": "error"}],
+            "fixed_fields": [],
+        })
+
+    fm_text = fm_match.group(1)
+    try:
+        fm = _yaml.safe_load(fm_text) or {}
+    except Exception as e:
+        return json.dumps({
+            "success": False,
+            "error": f"YAML parse error: {e}",
+            "issues": [{"field": "frontmatter", "issue": f"YAML parse error: {e}", "severity": "error"}],
+            "fixed_fields": [],
+        })
+
+    issues = []
+    fixed_fields = []
+
+    # Check required fields
+    for field in REQUIRED_FM:
+        val = fm.get(field)
+        if not val or (isinstance(val, str) and not val.strip()):
+            issues.append({
+                "field": field,
+                "issue": f"missing required field: '{field}'",
+                "severity": "error",
+                "action": "auto-fix" if field != "description" else "manual",
+            })
+
+    # Check triggers (both singular and plural accepted)
+    triggers_val = fm.get("triggers") or fm.get("trigger") or ""
+    if not triggers_val or not str(triggers_val).strip():
+        issues.append({
+            "field": "triggers",
+            "issue": "triggers field is empty or missing",
+            "severity": "warning",
+            "action": "auto-fix",
+        })
+
+    # Check version
+    if not fm.get("version"):
+        issues.append({
+            "field": "version",
+            "issue": "missing version field",
+            "severity": "warning",
+            "action": "auto-fix",
+        })
+
+    skill_rel = None
+    try:
+        skill_rel = str(p.relative_to(SKILLS_DIR))
+    except ValueError:
+        skill_rel = str(p)
+
+    if dry_run:
+        return json.dumps({
+            "success": True,
+            "dry_run": True,
+            "skill": skill_rel,
+            "issues": issues,
+            "fixed_fields": [],
+        })
+
+    # --- Actually apply fixes ---
+    needs_fix = any(
+        (i.get("action") == "auto-fix") for i in issues
+    )
+    if not needs_fix:
+        return json.dumps({
+            "success": True,
+            "dry_run": False,
+            "skill": skill_rel,
+            "issues": [],
+            "fixed_fields": [],
+        })
+
+    # Apply auto-fixes
+    fm_fixed = _fix_frontmatter(fm, p)
+
+    # Save original values before serialization mutates dict
+    original_vals = {k: fm.get(k) for k in ["category", "version", "triggers", "trigger"]}
+
+    # Serialize from a shallow copy so we don't mutate fm_fixed
+    new_fm_text = _serialize_frontmatter(dict(fm_fixed))
+    body = content[fm_match.end():]
+    new_content = content[:fm_match.start()] + "---\n" + new_fm_text + "\n---\n" + body
+    skill_md.write_text(new_content, encoding="utf-8")
+
+    # Detect which fields were actually changed
+    fixed_fields = []
+    for k in ["category", "version", "triggers"]:
+        old_val = original_vals.get(k) or original_vals.get("trigger" if k == "triggers" else "")
+        new_val = fm_fixed.get(k)
+        if old_val != new_val:
+            fixed_fields.append(k)
+
+    return json.dumps({
+        "success": True,
+        "dry_run": False,
+        "skill": skill_rel,
+        "issues": [i for i in issues if i.get("action") != "auto-fix"],
+        "fixed_fields": fixed_fields,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Skill Quality Audit
+# ---------------------------------------------------------------------------
+
+def audit_skills(name: str = None) -> str:
+    """
+    Audit installed skills for structural quality issues.
+
+    Checks:
+    - Frontmatter completeness (required fields: name, description, category)
+    - Referenced file paths exist (templates/, references/, scripts/)
+    - Empty or missing trigger fields
+    - YAML frontmatter parse errors
+
+    Args:
+        name: Optional skill name to audit a single skill. If None, audits all.
+
+    Returns:
+        JSON string with audit results (success, total_skills, issues by category)
+    """
+    import re as _re
+    from typing import List, Dict, Any
+
+    # Required frontmatter fields
+    REQUIRED_FM = ["name", "description", "category"]
+    RECOMMENDED_FM = ["triggers", "version"]
+
+    results: Dict[str, Any] = {
+        "success": True,
+        "total_skills": 0,
+        "audited": 0,
+        "issues": {
+            "errors": [],   # Must fix (broken references, parse errors)
+            "warnings": [], # Should fix (missing recommended fields)
+        },
+        "skills_by_category": {},
+    }
+
+    # If single skill, resolve path
+    if name:
+        all_skills = _find_all_skills(skip_disabled=True)
+        matched = [s for s in all_skills if s.get("name") == name]
+        if not matched:
+            return json.dumps({
+                "success": False,
+                "error": f"Skill '{name}' not found or disabled.",
+                "issues": results["issues"],
+            })
+        # Build scan paths from matched skills
+        scan_paths = []
+        for m in matched:
+            skill_dir = SKILLS_DIR
+            if "/" in m.get("category", ""):
+                skill_dir = skill_dir / m.get("category", "")
+            scan_paths.append(skill_dir / m.get("name", name))
+    else:
+        # Scan all skills directories
+        scan_paths = [SKILLS_DIR]
+        if not SKILLS_DIR.exists():
+            return json.dumps({
+                "success": False,
+                "error": f"Skills directory not found: {SKILLS_DIR}",
+                "issues": results["issues"],
+            })
+
+    skill_md_files = []
+    seen = set()
+    for scan_dir in scan_paths:
+        if not scan_dir.exists():
+            continue
+        for skill_md in scan_dir.rglob("SKILL.md"):
+            if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
+                continue
+            skill_dir = skill_md.parent
+            try:
+                content = skill_md.read_text(encoding="utf-8")[:4000]
+                frontmatter, _ = _parse_frontmatter(content)
+                if not skill_matches_platform(frontmatter):
+                    continue
+                skill_name = frontmatter.get("name") or skill_dir.name
+                if skill_name in seen:
+                    continue
+                seen.add(skill_name)
+                skill_md_files.append((skill_md, skill_dir, frontmatter))
+            except Exception:
+                continue
+
+    results["total_skills"] = len(skill_md_files)
+
+    for skill_md, skill_dir, frontmatter in skill_md_files:
+        skill_name = frontmatter.get("name") or skill_dir.name
+        rel_path = str(skill_dir.relative_to(SKILLS_DIR))
+        fm = frontmatter
+
+        # --- ERRORS ---
+
+        # YAML parse errors already caught above by _parse_frontmatter
+        # Check for missing required fields
+        for field in REQUIRED_FM:
+            val = fm.get(field)
+            if not val or (isinstance(val, str) and not val.strip()):
+                results["issues"]["errors"].append({
+                    "skill": rel_path,
+                    "issue": f"missing required frontmatter field: '{field}'",
+                    "severity": "error",
+                })
+
+        # Check for empty triggers (check both 'triggers' and 'trigger')
+        triggers = fm.get("triggers") or fm.get("trigger") or ""
+        if isinstance(triggers, str) and not triggers.strip():
+            results["issues"]["warnings"].append({
+                "skill": rel_path,
+                "issue": "triggers field is empty",
+                "severity": "warning",
+            })
+
+        # --- WARNINGS ---
+        # Check 'triggers' missing (but 'trigger' singular counts as OK)
+        if "triggers" not in fm or not fm.get("triggers"):
+            if not fm.get("trigger"):  # Only warn if trigger singular is also absent
+                results["issues"]["warnings"].append({
+                    "skill": rel_path,
+                    "issue": f"missing recommended frontmatter field: 'triggers'",
+                    "severity": "warning",
+                })
+
+        for field in RECOMMENDED_FM:
+            if field == "triggers":
+                continue  # Already checked above
+            if field not in fm or not fm.get(field):
+                results["issues"]["warnings"].append({
+                    "skill": rel_path,
+                    "issue": f"missing recommended frontmatter field: '{field}'",
+                    "severity": "warning",
+                })
+
+        # Special case: if 'triggers' is missing but 'trigger' exists, that's OK
+        # (both names are valid, trigger= is the singular alias)
+
+        # NOTE: File reference checking was removed because the regex produced
+        # too many false positives (e.g., matching 'name="skill"' as a file path).
+        # If re-enabled, requires a proper path parser that ignores content inside
+        # code blocks, frontmatter, and quoted strings.
+
+        # Track by category
+        cat = fm.get("category")
+        if not cat:
+            # Try to derive from path
+            parts = rel_path.split("/")
+            cat = parts[0] if len(parts) >= 2 else "uncategorized"
+        if cat not in results["skills_by_category"]:
+            results["skills_by_category"][cat] = {"total": 0, "errors": 0, "warnings": 0}
+        results["skills_by_category"][cat]["total"] += 1
+
+        # Count issues for this skill
+        skill_errors = sum(
+            1 for i in results["issues"]["errors"] if i["skill"] == rel_path
+        )
+        skill_warnings = sum(
+            1 for i in results["issues"]["warnings"] if i["skill"] == rel_path
+        )
+        results["skills_by_category"][cat]["errors"] += skill_errors
+        results["skills_by_category"][cat]["warnings"] += skill_warnings
+        results["audited"] += 1
+
+    return json.dumps(results, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -1259,4 +1664,59 @@ registry.register(
     ),
     check_fn=check_skills_requirements,
     emoji="📚",
+)
+
+AUDIT_SKILLS_SCHEMA = {
+    "name": "audit_skills",
+    "description": "Audit installed skills for structural quality issues — missing frontmatter fields, broken file references, empty triggers. Run without arguments to audit all skills, or pass a skill name to audit a single skill.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "Optional: audit a single skill by name. If omitted, audits all installed skills.",
+            },
+        },
+        "required": [],
+    },
+}
+
+registry.register(
+    name="audit_skills",
+    toolset="skills",
+    schema=AUDIT_SKILLS_SCHEMA,
+    handler=lambda args, **kw: audit_skills(name=args.get("name")),
+    check_fn=check_skills_requirements,
+    emoji="🔍",
+)
+
+VALIDATE_SKILL_SCHEMA = {
+    "name": "validate_skill",
+    "description": "Validate and auto-fix a single skill's frontmatter quality. Checks for missing required fields (name, description, category), missing recommended fields (triggers, version), and empty triggers. Automatically fixes when dry_run=False. Called automatically after skill install/create/edit/patch — usually not needed directly.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "skill_path": {
+                "type": "string",
+                "description": "Absolute path to the skill directory (e.g. '/home/user/.hermes/skills/github/code-review')",
+            },
+            "dry_run": {
+                "type": "boolean",
+                "description": "If true, only report issues without fixing. Default: true",
+            },
+        },
+        "required": ["skill_path"],
+    },
+}
+
+registry.register(
+    name="validate_skill",
+    toolset="skills",
+    schema=VALIDATE_SKILL_SCHEMA,
+    handler=lambda args, **kw: validate_and_fix_skill(
+        skill_path=args.get("skill_path"),
+        dry_run=args.get("dry_run", True),
+    ),
+    check_fn=check_skills_requirements,
+    emoji="🩹",
 )

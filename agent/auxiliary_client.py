@@ -104,6 +104,9 @@ _API_KEY_PROVIDER_AUX_MODELS: Dict[str, str] = {
     "opencode-zen": "gemini-3-flash",
     "opencode-go": "glm-5",
     "kilocode": "google/gemini-3-flash-preview",
+    "xiaomi": "mimo-v2-pro",
+    "deepseek": "deepseek-chat",
+    "qianfan": "kimi-k2.5",
 }
 
 # Vision-specific model overrides for direct providers.
@@ -1014,6 +1017,37 @@ def _normalize_main_runtime(main_runtime: Optional[Dict[str, Any]]) -> Dict[str,
     return normalized
 
 
+def _try_qianfan() -> Tuple[Optional[Any], Optional[str]]:
+    """Try Baidu Qianfan (custom_providers.qianfan) for auxiliary tasks.
+
+    Returns (client, model) if qianfan is configured in custom_providers,
+    otherwise (None, None).
+    """
+    try:
+        from hermes_cli.config import load_config
+        config = load_config()
+    except Exception:
+        return None, None
+
+    custom_providers = config.get("custom_providers", [])
+    qianfan_cfg = None
+    for cp in custom_providers:
+        if isinstance(cp, dict) and cp.get("name") == "qianfan":
+            qianfan_cfg = cp
+            break
+    if not qianfan_cfg:
+        return None, None
+
+    base_url = str(qianfan_cfg.get("base_url", "")).strip().rstrip("/")
+    api_key = str(qianfan_cfg.get("api_key", "")).strip()
+    if not base_url or not api_key:
+        return None, None
+
+    model = "kimi-k2.5"
+    logger.debug("Auxiliary client: qianfan (%s)", model)
+    return OpenAI(api_key=api_key, base_url=base_url), model
+
+
 def _get_provider_chain() -> List[tuple]:
     """Return the ordered provider detection chain.
 
@@ -1024,6 +1058,7 @@ def _get_provider_chain() -> List[tuple]:
         ("openrouter", _try_openrouter),
         ("nous", _try_nous),
         ("local/custom", _try_custom_endpoint),
+        ("qianfan", _try_qianfan),
         ("openai-codex", _try_codex),
         ("api-key", _resolve_api_key_provider),
     ]
@@ -1099,7 +1134,8 @@ def _try_payment_fallback(
     # Map common resolved_provider values back to chain labels.
     _alias_to_label = {"openrouter": "openrouter", "nous": "nous",
                        "openai-codex": "openai-codex", "codex": "openai-codex",
-                       "custom": "local/custom", "local/custom": "local/custom"}
+                       "custom": "local/custom", "local/custom": "local/custom",
+                       "qianfan": "qianfan"}
     skip_chain_labels = {_alias_to_label.get(s, s) for s in skip_labels}
 
     tried = []
