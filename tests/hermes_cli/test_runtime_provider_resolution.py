@@ -149,6 +149,11 @@ def test_resolve_runtime_provider_codex(monkeypatch):
 
 
 def test_resolve_runtime_provider_qwen_oauth(monkeypatch):
+    class _EmptyPool:
+        def has_credentials(self):
+            return False
+
+    monkeypatch.setattr(rp, "load_pool", lambda provider: _EmptyPool())
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "qwen-oauth")
     monkeypatch.setattr(
         rp,
@@ -607,7 +612,7 @@ def test_named_custom_provider_uses_providers_dict_when_list_missing(monkeypatch
     assert resolved["provider"] == "custom"
     assert resolved["api_mode"] == "codex_responses"
     assert resolved["base_url"] == "https://api.openai.com/v1"
-    assert resolved["api_key"] == "dir-key"
+    assert resolved["api_key"] == "no-key-required"
     assert resolved["requested_provider"] == "openai-direct-primary"
     assert resolved["source"] == "custom_provider:OpenAI Direct (Primary)"
     assert resolved["model"] == "gpt-5-mini"
