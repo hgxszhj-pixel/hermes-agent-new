@@ -34,6 +34,45 @@ from hermes_cli.auth import (
     write_credential_pool,
 )
 
+
+def _extract_codex_identity_from_id_token(id_token: str) -> Dict[str, str]:
+    claims = _decode_jwt_claims(id_token)
+    identity: Dict[str, str] = {}
+    for key in ("https://api.openai.com/auth.chatgpt_account_id", "chatgpt_account_id", "account_id"):
+        value = claims.get(key)
+        if isinstance(value, str) and value.strip():
+            identity["account_id"] = value.strip()
+            break
+    for key in ("https://api.openai.com/auth.chatgpt_user_id", "chatgpt_user_id", "user_id"):
+        value = claims.get(key)
+        if isinstance(value, str) and value.strip():
+            identity["user_id"] = value.strip()
+            break
+    return identity
+
+
+def _extract_pool_codex_identity(entry: "PooledCredential") -> Dict[str, str]:
+    identity: Dict[str, str] = {}
+    access_claims = _decode_jwt_claims(entry.access_token)
+    for key in ("https://api.openai.com/auth.chatgpt_account_id", "chatgpt_account_id", "account_id"):
+        value = access_claims.get(key)
+        if isinstance(value, str) and value.strip():
+            identity["account_id"] = value.strip()
+            break
+    for key in ("https://api.openai.com/auth.chatgpt_user_id", "chatgpt_user_id", "user_id"):
+        value = access_claims.get(key)
+        if isinstance(value, str) and value.strip():
+            identity["user_id"] = value.strip()
+            break
+    return identity
+
+
+def _codex_identity_matches(pool_identity: Dict[str, str], cli_identity: Dict[str, str]) -> bool:
+    required_keys = ("account_id", "user_id")
+    if any(not pool_identity.get(k) or not cli_identity.get(k) for k in required_keys):
+        return False
+    return all(pool_identity[k] == cli_identity[k] for k in required_keys)
+
 logger = logging.getLogger(__name__)
 
 
@@ -375,6 +414,14 @@ class CredentialPool:
     def has_credentials(self) -> bool:
         return bool(self._entries)
 
+    @property
+    def size(self) -> int:
+        return len(self._entries)
+
+    @property
+    def active_lease_count(self) -> int:
+        return sum(self._active_leases.values())
+
     def has_available(self) -> bool:
         """True if at least one entry is not currently in exhaustion cooldown."""
         return bool(self._available_entries())
@@ -420,6 +467,24 @@ class CredentialPool:
         self._persist()
         return updated
 
+    def mark_success(self, credential_id: str) -> Optional[PooledCredential]:
+        with self._lock:
+            entry = next((item for item in self._entries if item.id == credential_id), None)
+            if entry is None:
+                return None
+            updated = replace(
+                entry,
+                last_status=STATUS_OK,
+                last_status_at=time.time(),
+                last_error_code=None,
+                last_error_reason=None,
+                last_error_message=None,
+                last_error_reset_at=None,
+            )
+            self._replace_entry(entry, updated)
+            self._persist()
+            return updated
+
     def _sync_anthropic_entry_from_credentials_file(self, entry: PooledCredential) -> PooledCredential:
         """Sync a claude_code pool entry from ~/.claude/.credentials.json if tokens differ.
 
@@ -460,10 +525,8 @@ class CredentialPool:
     def _sync_codex_entry_from_cli(self, entry: PooledCredential) -> PooledCredential:
         """Sync an openai-codex pool entry from ~/.codex/auth.json if tokens differ.
 
-        OpenAI OAuth refresh tokens are single-use and rotate on every refresh.
-        When the Codex CLI (or another Hermes profile) refreshes its token,
-        the pool entry's refresh_token becomes stale.  This method detects that
-        by comparing against ~/.codex/auth.json and syncing the fresh pair.
+        Fail closed unless we can prove the CLI tokens belong to the same
+        ChatGPT account/user as the pool entry.
         """
         if self.provider != "openai-codex":
             return entry
@@ -471,10 +534,34 @@ class CredentialPool:
             cli_tokens = _import_codex_cli_tokens()
             if not cli_tokens:
                 return entry
-            cli_refresh = cli_tokens.get("refresh_token", "")
-            cli_access = cli_tokens.get("access_token", "")
-            if cli_refresh and cli_refresh != entry.refresh_token:
-                logger.debug("Pool entry %s: syncing tokens from ~/.codex/auth.json (refresh token changed)", entry.id)
+
+            cli_access = str(cli_tokens.get("access_token", "") or "").strip()
+            cli_refresh = str(cli_tokens.get("refresh_token", "") or "").strip()
+            if not cli_access or not cli_refresh:
+                return entry
+
+            cli_identity = {}
+            id_token = cli_tokens.get("id_token") or cli_tokens.get("idToken")
+            if isinstance(id_token, str) and id_token.strip():
+                cli_identity = _extract_codex_identity_from_id_token(id_token.strip())
+            if not cli_identity:
+                account_id = cli_tokens.get("account_id") or cli_tokens.get("tokens.account_id")
+                user_id = cli_tokens.get("user_id") or cli_tokens.get("tokens.user_id")
+                if isinstance(account_id, str) and account_id.strip():
+                    cli_identity["account_id"] = account_id.strip()
+                if isinstance(user_id, str) and user_id.strip():
+                    cli_identity["user_id"] = user_id.strip()
+
+            pool_identity = _extract_pool_codex_identity(entry)
+            if not _codex_identity_matches(pool_identity, cli_identity):
+                logger.warning(
+                    "Refusing to sync Codex pool entry %s from ~/.codex/auth.json: identity mismatch or unproven",
+                    entry.id,
+                )
+                return entry
+
+            if cli_refresh != entry.refresh_token:
+                logger.debug("Pool entry %s: syncing tokens from ~/.codex/auth.json (identity verified)", entry.id)
                 updated = replace(
                     entry,
                     access_token=cli_access,
