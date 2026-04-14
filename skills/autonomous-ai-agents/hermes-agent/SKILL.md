@@ -317,7 +317,7 @@ Type these during an interactive chat session.
 ~/.hermes/sessions/         Session transcripts
 ~/.hermes/logs/             Gateway and error logs
 ~/.hermes/auth.json         OAuth tokens and credential pools
-~/.hermes/hermes-agent/     Source code (if git-installed)
+$HERMES_INSTALL_DIR         Source code (defaults to ~/.hermes/hermes-agent when git-installed)
 ```
 
 Profiles use `~/.hermes/profiles/<name>/` with the same layout.
@@ -593,7 +593,7 @@ hermes config set auxiliary.vision.model <model_name>
 | CLI commands | `hermes --help` or [CLI reference](https://hermes-agent.nousresearch.com/docs/reference/cli-commands) |
 | Gateway logs | `~/.hermes/logs/gateway.log` |
 | Session files | `~/.hermes/sessions/` or `hermes sessions browse` |
-| Source code | `~/.hermes/hermes-agent/` |
+| Source code | `$HERMES_INSTALL_DIR` (defaults to `~/.hermes/hermes-agent/`) |
 
 ---
 
