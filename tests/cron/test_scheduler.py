@@ -1216,3 +1216,83 @@ class TestSendMediaViaAdapter:
         self._run_with_loop(adapter, "123", media_files, None, {"id": "j4"})
         adapter.send_voice.assert_called_once()
         adapter.send_image_file.assert_called_once()
+
+
+
+
+class TestEmptyResponseWarning:
+    """tick() must mark jobs with empty agent responses as 'warning', not 'ok'.
+
+    Regression test for #8585: invalid model names (and other silent API
+    failures) caused run_job() to return success=True with an empty
+    final_response, and mark_job_run() stored last_status="ok", making
+    the failure invisible in /cron list output.
+    """
+
+    _MINIMAL_JOB = {
+        "id": "job-test-001",
+        "name": "test-job",
+        "prompt": "summarise logs",
+        "schedule": "every 1h",
+        "schedule_display": "every 1h",
+        "enabled": True,
+        "origin": {},
+        "repeat": {"times": None, "completed": 0},
+        "next_run_at": None,
+        "last_run_at": None,
+        "last_status": None,
+        "last_error": None,
+        "last_delivery_error": None,
+        "state": "scheduled",
+    }
+
+    def test_empty_final_response_stored_as_warning(self, monkeypatch):
+        """When run_job returns success=True but final_response is empty,
+        tick() must call mark_job_run with empty_response=True so the job
+        shows last_status='warning' rather than 'ok'."""
+        captured = {}
+
+        def fake_mark(job_id, success, error=None, delivery_error=None, empty_response=False):
+            captured["empty_response"] = empty_response
+            captured["error"] = error
+
+        monkeypatch.setattr("cron.scheduler.run_job",
+                            lambda job: (True, "# Cron Job\n\n(No response generated)", "", None))
+        monkeypatch.setattr("cron.scheduler.save_job_output", lambda *a, **kw: "/tmp/out.md")
+        monkeypatch.setattr("cron.scheduler.mark_job_run", fake_mark)
+        monkeypatch.setattr("cron.scheduler._deliver_result", lambda *a, **kw: None)
+        monkeypatch.setattr("cron.scheduler.get_due_jobs", lambda: [dict(self._MINIMAL_JOB)])
+        monkeypatch.setattr("cron.scheduler.advance_next_run", lambda jid: None)
+
+        from cron.scheduler import tick
+        tick(adapters={}, loop=None, verbose=False)
+
+        assert captured.get("empty_response") is True, (
+            "tick() should pass empty_response=True to mark_job_run when "
+            "run_job returns success=True with an empty final_response"
+        )
+        assert captured.get("error") is not None, (
+            "tick() should supply a diagnostic error message with the warning"
+        )
+
+    def test_non_empty_response_not_flagged_as_warning(self, monkeypatch):
+        """A run that produces a real response must still be stored as 'ok'."""
+        captured = {}
+
+        def fake_mark(job_id, success, error=None, delivery_error=None, empty_response=False):
+            captured["empty_response"] = empty_response
+
+        monkeypatch.setattr("cron.scheduler.run_job",
+                            lambda job: (True, "# Cron Job\n\nAll done.", "All done.", None))
+        monkeypatch.setattr("cron.scheduler.save_job_output", lambda *a, **kw: "/tmp/out.md")
+        monkeypatch.setattr("cron.scheduler.mark_job_run", fake_mark)
+        monkeypatch.setattr("cron.scheduler._deliver_result", lambda *a, **kw: None)
+        monkeypatch.setattr("cron.scheduler.get_due_jobs", lambda: [dict(self._MINIMAL_JOB)])
+        monkeypatch.setattr("cron.scheduler.advance_next_run", lambda jid: None)
+
+        from cron.scheduler import tick
+        tick(adapters={}, loop=None, verbose=False)
+
+        assert captured.get("empty_response") is False, (
+            "tick() must NOT set empty_response=True when final_response is non-empty"
+        )
