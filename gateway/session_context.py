@@ -107,6 +107,17 @@ def clear_session_vars(tokens: list) -> None:
         var.reset(token)
 
 
+def reset_session_vars_to_defaults() -> None:
+    """Force all session context variables back to their defaults.
+
+    Unlike ``clear_session_vars`` (which restores the *previous* value via
+    tokens), this unconditionally sets every variable to its default.  Use
+    in test fixtures to guarantee a clean slate regardless of prior state.
+    """
+    for var in _VAR_MAP.values():
+        var.set("")
+
+
 def get_session_env(name: str, default: str = "") -> str:
     """Read a session context variable by its legacy ``HERMES_SESSION_*`` name.
 
