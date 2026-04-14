@@ -2792,6 +2792,17 @@ class GatewayRunner:
         if canonical == "voice":
             return await self._handle_voice_command(event)
 
+        if canonical == "queue":
+            queued_text = event.get_command_args().strip()
+            if not queued_text:
+                return "Usage: /queue <prompt>"
+            # In the gateway there is no local process loop like the CLI's
+            # pending-input queue. If the session is idle, treat /queue as the
+            # next user turn immediately by stripping the slash-command wrapper.
+            event.text = queued_text
+            command = None
+            canonical = None
+
         if self._draining:
             return f"⏳ Gateway is {self._status_action_gerund()} and is not accepting new work right now."
 

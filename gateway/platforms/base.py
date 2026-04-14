@@ -1509,7 +1509,15 @@ class BasePlatformAdapter(ABC):
             # session lifecycle and its cleanup races with the running task
             # (see PR #4926).
             cmd = event.get_command()
-            if cmd in ("approve", "deny", "status", "stop", "new", "reset", "background", "restart"):
+            cmd_def = None
+            if cmd:
+                try:
+                    from hermes_cli.commands import resolve_command as _resolve_command
+                    cmd_def = _resolve_command(cmd)
+                except Exception:
+                    cmd_def = None
+            canonical_cmd = cmd_def.name if cmd_def else cmd
+            if canonical_cmd in ("approve", "deny", "status", "stop", "new", "background", "restart", "queue"):
                 logger.debug(
                     "[%s] Command '/%s' bypassing active-session guard for %s",
                     self.name, cmd, session_key,
