@@ -847,6 +847,43 @@ class GatewayRunner:
             thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
         )
 
+    # Platforms where identity is not enforced by the transport layer.
+    # Owner detection is skipped for these to avoid false positives from
+    # spoofed user_ids.
+    _UNTRUSTED_IDENTITY_PLATFORMS = frozenset({
+        Platform.WEBHOOK,
+        Platform.API_SERVER,
+    })
+
+    def _is_owner_source(self, source) -> bool:
+        """Return True if this inbound source is the provisioned owner.
+
+        Strict check: only recognizes DM-shaped home channels where the
+        chat_id matches, the platform enforces identity, and chat_type was
+        explicitly set to "dm". Group-chat home channels and untrusted
+        platforms fall through to False.
+
+        On False, callers should continue to pass source.user_id to AIAgent
+        so non-owner callers land on their own transport-level peer.
+        """
+        if not source or not source.platform:
+            return False
+        if source.platform in self._UNTRUSTED_IDENTITY_PLATFORMS:
+            return False
+        hc = self.config.get_home_channel(source.platform)
+        if not hc:
+            return False
+        if str(source.chat_id) != str(hc.chat_id):
+            return False
+        # Strict DM check. SessionSource.chat_type defaults to "dm"
+        # (gateway/session.py:78), so an adapter that forgets to set it for a
+        # group chat would pass this check — a false-positive vector. Adapters
+        # MUST set chat_type explicitly for non-DM sources. This is already
+        # the case for all shipped adapters (Discord, Telegram, Signal, etc.).
+        if getattr(source, "chat_type", None) != "dm":
+            return False
+        return True
+
     def _resolve_session_agent_runtime(
         self,
         *,
@@ -3431,6 +3468,7 @@ class GatewayRunner:
                                     model=_hyg_model,
                                     max_iterations=4,
                                     quiet_mode=True,
+                                    skip_memory=True,
                                     enabled_toolsets=["memory"],
                                     session_id=session_entry.session_id,
                                 )
@@ -5349,6 +5387,12 @@ class GatewayRunner:
             self._service_tier = self._load_service_tier()
             turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
 
+            _is_owner = self._is_owner_source(source)
+            _legacy_peers = (
+                [str(hc.chat_id) for p in Platform
+                 if (hc := self.config.get_home_channel(p))]
+            ) if _is_owner else []
+
             def run_sync():
                 agent = AIAgent(
                     model=turn_route["model"],
@@ -5368,7 +5412,8 @@ class GatewayRunner:
                     provider_data_collection=pr.get("data_collection"),
                     session_id=task_id,
                     platform=platform_key,
-                    user_id=source.user_id,
+                    user_id=None if _is_owner else source.user_id,
+                    legacy_peer_ids=_legacy_peers,
                     session_db=self._session_db,
                     fallback_model=self._fallback_model,
                 )
@@ -7254,6 +7299,7 @@ class GatewayRunner:
                                 thread_id=thread_id or None,
                                 user_id=user_id or None,
                                 user_name=user_name or None,
+                                chat_type="synthetic",  # Not a real DM — skip owner detection
                             )
                             synth_event = MessageEvent(
                                 text=synth_text,
@@ -7861,6 +7907,12 @@ class GatewayRunner:
 
             turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
 
+            _is_owner = self._is_owner_source(source)
+            _legacy_peers = (
+                [str(hc.chat_id) for p in Platform
+                 if (hc := self.config.get_home_channel(p))]
+            ) if _is_owner else []
+
             # Check agent cache — reuse the AIAgent from the previous message
             # in this session to preserve the frozen system prompt and tool
             # schemas for prompt cache hits.
@@ -7902,7 +7954,8 @@ class GatewayRunner:
                     provider_data_collection=pr.get("data_collection"),
                     session_id=session_id,
                     platform=platform_key,
-                    user_id=source.user_id,
+                    user_id=None if _is_owner else source.user_id,
+                    legacy_peer_ids=_legacy_peers,
                     session_db=self._session_db,
                     fallback_model=self._fallback_model,
                 )

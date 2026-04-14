@@ -149,8 +149,6 @@ class HonchoMemoryProvider(MemoryProvider):
         self._lazy_init_kwargs: Optional[dict] = None
         self._lazy_init_session_id: Optional[str] = None
 
-        # Port #4053: cron guard — when True, plugin is fully inactive
-        self._cron_skipped = False
 
     @property
     def name(self) -> str:
@@ -195,20 +193,11 @@ class HonchoMemoryProvider(MemoryProvider):
     def initialize(self, session_id: str, **kwargs) -> None:
         """Initialize Honcho session manager.
 
-        Handles: cron guard, recall_mode, session name resolution,
+        Handles: recall_mode, session name resolution,
         peer memory mode, SOUL.md ai_peer sync, memory file migration,
         and pre-warming context at init.
         """
         try:
-            # ----- Port #4053: cron guard -----
-            agent_context = kwargs.get("agent_context", "")
-            platform = kwargs.get("platform", "cli")
-            if agent_context in ("cron", "flush") or platform == "cron":
-                logger.debug("Honcho skipped: cron/flush context (agent_context=%s, platform=%s)",
-                             agent_context, platform)
-                self._cron_skipped = True
-                return
-
             from plugins.memory.honcho.client import HonchoClientConfig, get_honcho_client
             from plugins.memory.honcho.session import HonchoSessionManager
 
@@ -217,15 +206,17 @@ class HonchoMemoryProvider(MemoryProvider):
                 logger.debug("Honcho not configured — plugin inactive")
                 return
 
-            # Override peer_name with gateway user_id for per-user memory scoping.
-            # Only when no explicit peerName was configured — an explicit peerName
-            # means the user chose their identity; a raw user_id (e.g. Telegram
-            # chat ID) should not silently replace it.
+            # Override peer_name with the caller-supplied user_id so each caller
+            # gets their own Honcho peer.  For owner sessions the gateway will
+            # stop passing user_id once user-unify ships — until then, owner
+            # messages fragment across transport-level peers (pre-#6995 behavior,
+            # preferable to the active stranger/cron pollution #6995 introduced).
             _gw_user_id = kwargs.get("user_id")
-            if _gw_user_id and not cfg.peer_name:
+            if _gw_user_id:
                 cfg.peer_name = _gw_user_id
 
             self._config = cfg
+            self._legacy_peer_ids = kwargs.get("legacy_peer_ids") or []
 
             # ----- B1: recall_mode from config -----
             self._recall_mode = cfg.recall_mode  # "context", "tools", or "hybrid"
@@ -324,8 +315,6 @@ class HonchoMemoryProvider(MemoryProvider):
         """
         if self._manager and self._session_initialized:
             return True
-        if self._cron_skipped:
-            return False
         if not self._config or not self._lazy_init_kwargs:
             return False
 
@@ -351,6 +340,12 @@ class HonchoMemoryProvider(MemoryProvider):
         if rep:
             parts.append(f"## User Representation\n{rep}")
 
+        # Legacy representations from pre-unification transport-level peers.
+        # Merged alongside the primary so the model sees full owner history.
+        legacy = ctx.get("legacy_representations", "")
+        if legacy:
+            parts.append(f"## Prior Channel History\n{legacy}")
+
         card = ctx.get("card", "")
         if card:
             parts.append(f"## User Peer Card\n{card}")
@@ -374,8 +369,6 @@ class HonchoMemoryProvider(MemoryProvider):
         (user representation, peer card, AI representation, continuity synthesis).
         Subsequent calls return the cached block for prompt caching stability.
         """
-        if self._cron_skipped:
-            return ""
         if not self._manager or not self._session_key:
             # tools-only mode without session yet still returns a minimal block
             if self._recall_mode == "tools" and self._config:
@@ -393,7 +386,10 @@ class HonchoMemoryProvider(MemoryProvider):
                 if self._first_turn_context is None:
                     # First call — fetch and cache
                     try:
-                        ctx = self._manager.get_prefetch_context(self._session_key)
+                        ctx = self._manager.get_prefetch_context(
+                            self._session_key,
+                            legacy_peer_ids=self._legacy_peer_ids,
+                        )
                         self._first_turn_context = self._format_first_turn_context(ctx) if ctx else ""
                     except Exception as e:
                         logger.debug("Honcho first-turn context fetch failed: %s", e)
@@ -436,9 +432,6 @@ class HonchoMemoryProvider(MemoryProvider):
         B5: Respects injection_frequency — "first-turn" returns cached/empty after turn 0.
         Port #3265: Truncates to context_tokens budget.
         """
-        if self._cron_skipped:
-            return ""
-
         # B1: tools-only mode — no auto-injection
         if self._recall_mode == "tools":
             return ""
@@ -479,8 +472,6 @@ class HonchoMemoryProvider(MemoryProvider):
 
         B5: Checks cadence before firing background threads.
         """
-        if self._cron_skipped:
-            return
         if not self._manager or not self._session_key or not query:
             return
 
@@ -576,8 +567,6 @@ class HonchoMemoryProvider(MemoryProvider):
         Messages exceeding the Honcho API limit (default 25k chars) are
         split into multiple messages with continuation markers.
         """
-        if self._cron_skipped:
-            return
         if not self._manager or not self._session_key:
             return
 
@@ -605,8 +594,6 @@ class HonchoMemoryProvider(MemoryProvider):
         """Mirror built-in user profile writes as Honcho conclusions."""
         if action != "add" or target != "user" or not content:
             return
-        if self._cron_skipped:
-            return
         if not self._manager or not self._session_key:
             return
 
@@ -621,8 +608,6 @@ class HonchoMemoryProvider(MemoryProvider):
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         """Flush all pending messages to Honcho on session end."""
-        if self._cron_skipped:
-            return
         if not self._manager:
             return
         # Wait for pending sync
@@ -638,16 +623,12 @@ class HonchoMemoryProvider(MemoryProvider):
 
         B1: context-only mode hides all tools.
         """
-        if self._cron_skipped:
-            return []
         if self._recall_mode == "context":
             return []
         return list(ALL_TOOL_SCHEMAS)
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         """Handle a Honcho tool call, with lazy session init for tools-only mode."""
-        if self._cron_skipped:
-            return tool_error("Honcho is not active (cron context).")
 
         # Port #1957: ensure session is initialized for tools-only mode
         if not self._session_initialized:
