@@ -173,3 +173,161 @@ def test_api_calendar_list_respects_date_range(api_module):
     params = json.loads(gws_args[params_idx + 1])
     assert params["timeMin"] == "2026-04-01T00:00:00Z"
     assert params["timeMax"] == "2026-04-07T23:59:59Z"
+
+
+def test_api_get_sendas_primary_prefers_primary_alias(api_module):
+    completed = subprocess.CompletedProcess(
+        args=[],
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "sendAs": [
+                    {"sendAsEmail": "alias@example.com", "isDefault": True, "signature": "<p>Default</p>"},
+                    {"sendAsEmail": "primary@example.com", "isPrimary": True, "signature": "<p>Primary</p>"},
+                ]
+            }
+        ),
+        stderr="",
+    )
+
+    with patch.object(subprocess, "run", return_value=completed):
+        alias = api_module._get_sendas_primary()
+
+    assert alias["sendAsEmail"] == "primary@example.com"
+    assert alias["signature"] == "<p>Primary</p>"
+
+
+def test_api_get_sendas_primary_gracefully_degrades_on_failure(api_module):
+    completed = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="boom")
+
+    with patch.object(subprocess, "run", return_value=completed):
+        alias = api_module._get_sendas_primary()
+
+    assert alias == {}
+
+
+def test_api_gmail_send_appends_signature_and_forces_html(api_module):
+    captured = {}
+    sendas = subprocess.CompletedProcess(
+        args=[],
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "sendAs": [
+                    {"sendAsEmail": "lev@valstratis.com", "isPrimary": True, "signature": "<table>sig</table>"}
+                ]
+            }
+        ),
+        stderr="",
+    )
+    send = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    def capture_run(cmd, **kwargs):
+        if "sendAs" in cmd:
+            return sendas
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return send
+
+    args = api_module.argparse.Namespace(
+        to="user@example.com",
+        subject="Hi",
+        body="<p>Hello</p>",
+        cc="",
+        html=False,
+        no_signature=False,
+        thread_id="",
+        func=api_module.gmail_send,
+    )
+
+    with patch.object(subprocess, "run", side_effect=capture_run):
+        with pytest.raises(SystemExit):
+            api_module.gmail_send(args)
+
+    gws_args = captured["cmd"][2:]
+    body_idx = gws_args.index("--body")
+    assert gws_args[body_idx + 1] == "<p>Hello</p><br><br><table>sig</table>"
+    assert "--html" in gws_args
+
+
+def test_api_gmail_send_no_signature_leaves_body_unchanged(api_module):
+    captured = {}
+    sendas = subprocess.CompletedProcess(
+        args=[],
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "sendAs": [
+                    {"sendAsEmail": "lev@valstratis.com", "isPrimary": True, "signature": "<table>sig</table>"}
+                ]
+            }
+        ),
+        stderr="",
+    )
+    send = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    def capture_run(cmd, **kwargs):
+        if "sendAs" in cmd:
+            return sendas
+        captured["cmd"] = cmd
+        return send
+
+    args = api_module.argparse.Namespace(
+        to="user@example.com",
+        subject="Hi",
+        body="Hello",
+        cc="",
+        html=False,
+        no_signature=True,
+        thread_id="",
+        func=api_module.gmail_send,
+    )
+
+    with patch.object(subprocess, "run", side_effect=capture_run):
+        with pytest.raises(SystemExit):
+            api_module.gmail_send(args)
+
+    gws_args = captured["cmd"][2:]
+    body_idx = gws_args.index("--body")
+    assert gws_args[body_idx + 1] == "Hello"
+    assert "--html" not in gws_args
+
+
+def test_api_gmail_reply_appends_signature_and_forces_html(api_module):
+    captured = {}
+    sendas = subprocess.CompletedProcess(
+        args=[],
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "sendAs": [
+                    {"sendAsEmail": "lev@valstratis.com", "isDefault": True, "signature": "<p>sig</p>"}
+                ]
+            }
+        ),
+        stderr="",
+    )
+    reply = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    def capture_run(cmd, **kwargs):
+        if "sendAs" in cmd:
+            return sendas
+        captured["cmd"] = cmd
+        return reply
+
+    args = api_module.argparse.Namespace(
+        message_id="abc123",
+        body="Thanks",
+        html=False,
+        no_signature=False,
+        func=api_module.gmail_reply,
+    )
+
+    with patch.object(subprocess, "run", side_effect=capture_run):
+        with pytest.raises(SystemExit):
+            api_module.gmail_reply(args)
+
+    gws_args = captured["cmd"][2:]
+    body_idx = gws_args.index("--body")
+    assert gws_args[body_idx + 1] == "Thanks<br><br><p>sig</p>"
+    assert "--html" in gws_args

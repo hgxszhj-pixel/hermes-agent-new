@@ -7,8 +7,8 @@ Maintains the same CLI interface for backward compatibility with Hermes skills.
 Usage:
   python google_api.py gmail search "is:unread" [--max 10]
   python google_api.py gmail get MESSAGE_ID
-  python google_api.py gmail send --to user@example.com --subject "Hi" --body "Hello"
-  python google_api.py gmail reply MESSAGE_ID --body "Thanks"
+  python google_api.py gmail send --to user@example.com --subject "Hi" --body "Hello" [--html] [--no-signature]
+  python google_api.py gmail reply MESSAGE_ID --body "Thanks" [--html] [--no-signature]
   python google_api.py calendar list [--start DATE] [--end DATE] [--calendar primary]
   python google_api.py calendar create --summary "Meeting" --start DATETIME --end DATETIME
   python google_api.py calendar delete EVENT_ID
@@ -31,13 +31,79 @@ BRIDGE = Path(__file__).parent / "gws_bridge.py"
 PYTHON = sys.executable
 
 
+def _gws_env() -> dict[str, str]:
+    return {
+        **os.environ,
+        "HERMES_HOME": os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")),
+    }
+
+
+def run_gws(*args: str, capture_output: bool = False) -> subprocess.CompletedProcess:
+    """Call gws via the bridge, optionally capturing stdout for helper calls."""
+    return subprocess.run(
+        [PYTHON, str(BRIDGE)] + list(args),
+        env=_gws_env(),
+        text=capture_output,
+        capture_output=capture_output,
+    )
+
+
 def gws(*args: str) -> None:
     """Call gws via the bridge and exit with its return code."""
-    result = subprocess.run(
-        [PYTHON, str(BRIDGE)] + list(args),
-        env={**os.environ, "HERMES_HOME": os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))},
-    )
+    result = run_gws(*args)
     sys.exit(result.returncode)
+
+
+def _get_sendas_primary() -> dict:
+    """Return the primary/default send-as alias including signature HTML.
+
+    Gmail stores the alias signature in sendAs settings, but API-sent raw MIME
+    messages do not get it appended automatically. Fetch it here so the wrapper
+    can preserve pre-GWS behavior without reintroducing the old Python Gmail
+    client.
+    """
+    result = run_gws(
+        "gmail",
+        "users",
+        "settings",
+        "sendAs",
+        "list",
+        "--params",
+        json.dumps({"userId": "me"}),
+        "--format",
+        "json",
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return {}
+
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return {}
+
+    aliases = payload.get("sendAs", [])
+    for alias in aliases:
+        if alias.get("isPrimary"):
+            return alias
+    for alias in aliases:
+        if alias.get("isDefault"):
+            return alias
+    return aliases[0] if aliases else {}
+
+
+def _apply_signature(body: str, *, html: bool, no_signature: bool) -> tuple[str, bool]:
+    alias = _get_sendas_primary()
+    signature = alias.get("signature")
+    if no_signature or not signature:
+        return body, html
+    return f"{body}<br><br>{signature}", True
+
+
+def _maybe_add_html(cmd: list[str], html: bool) -> list[str]:
+    if html:
+        cmd.append("--html")
+    return cmd
 
 
 # -- Gmail --
@@ -50,15 +116,18 @@ def gmail_get(args):
     gws("gmail", "+read", "--id", args.message_id, "--headers", "--format", "json")
 
 def gmail_send(args):
-    cmd = ["gmail", "+send", "--to", args.to, "--subject", args.subject, "--body", args.body, "--format", "json"]
+    body, html = _apply_signature(args.body, html=args.html, no_signature=args.no_signature)
+    cmd = ["gmail", "+send", "--to", args.to, "--subject", args.subject, "--body", body, "--format", "json"]
     if args.cc:
         cmd += ["--cc", args.cc]
-    if args.html:
-        cmd.append("--html")
+    _maybe_add_html(cmd, html)
     gws(*cmd)
 
 def gmail_reply(args):
-    gws("gmail", "+reply", "--message-id", args.message_id, "--body", args.body, "--format", "json")
+    body, html = _apply_signature(args.body, html=args.html, no_signature=args.no_signature)
+    cmd = ["gmail", "+reply", "--message-id", args.message_id, "--body", body, "--format", "json"]
+    _maybe_add_html(cmd, html)
+    gws(*cmd)
 
 def gmail_labels(args):
     gws("gmail", "users", "labels", "list", "--params", json.dumps({"userId": "me"}), "--format", "json")
@@ -229,12 +298,15 @@ def main():
     p.add_argument("--body", required=True)
     p.add_argument("--cc", default="")
     p.add_argument("--html", action="store_true", help="Send body as HTML")
+    p.add_argument("--no-signature", action="store_true", help="Do not append the sender's Gmail signature")
     p.add_argument("--thread-id", default="", help="Thread ID (unused with gws, kept for compat)")
     p.set_defaults(func=gmail_send)
 
     p = gmail_sub.add_parser("reply")
     p.add_argument("message_id", help="Message ID to reply to")
     p.add_argument("--body", required=True)
+    p.add_argument("--html", action="store_true", help="Send body as HTML")
+    p.add_argument("--no-signature", action="store_true", help="Do not append the sender's Gmail signature")
     p.set_defaults(func=gmail_reply)
 
     p = gmail_sub.add_parser("labels")
