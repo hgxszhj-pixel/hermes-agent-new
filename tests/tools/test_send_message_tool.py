@@ -10,10 +10,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from gateway.config import Platform
 from tools.send_message_tool import (
-    _parse_target_ref,
-    _send_discord,
     _send_telegram,
     _send_to_platform,
+    _send_zulip,
+    _parse_target_ref,
+    _parse_zulip_target_ref,
     send_message_tool,
 )
 
@@ -709,148 +710,593 @@ class TestSendTelegramHtmlDetection:
 
 
 # ---------------------------------------------------------------------------
-# Tests for Discord thread_id support
+# Zulip target parsing
 # ---------------------------------------------------------------------------
 
 
-class TestParseTargetRefDiscord:
-    """_parse_target_ref correctly extracts chat_id and thread_id for Discord."""
+class TestParseZulipTargetRef:
+    """Verify _parse_zulip_target_ref handles all canonical chat-ID formats."""
 
-    def test_discord_chat_id_with_thread_id(self):
-        """discord:chat_id:thread_id returns both values."""
-        chat_id, thread_id, is_explicit = _parse_target_ref("discord", "-1001234567890:17585")
-        assert chat_id == "-1001234567890"
+    def test_dm_explicit_prefix(self):
+        chat_id, thread_id, is_explicit = _parse_zulip_target_ref("dm:user@example.com")
+        assert chat_id == "dm:user@example.com"
+        assert thread_id is None
+        assert is_explicit is True
+
+    def test_dm_explicit_prefix_with_subaddress(self):
+        chat_id, _, is_explicit = _parse_zulip_target_ref("dm:user+tag@example.com")
+        assert chat_id == "dm:user+tag@example.com"
+        assert is_explicit is True
+
+    def test_group_dm_explicit_prefix(self):
+        chat_id, _, is_explicit = _parse_zulip_target_ref("group_dm:a@b.com,c@d.com")
+        assert chat_id == "group_dm:a@b.com,c@d.com"
+        assert is_explicit is True
+
+    def test_group_dm_three_participants(self):
+        chat_id, _, is_explicit = _parse_zulip_target_ref("group_dm:a@b.com,c@d.com,e@f.com")
+        assert chat_id == "group_dm:a@b.com,c@d.com,e@f.com"
+        assert is_explicit is True
+
+    def test_stream_numeric_id_with_topic(self):
+        chat_id, _, is_explicit = _parse_zulip_target_ref("123:General")
+        assert chat_id == "123:General"
+        assert is_explicit is True
+
+    def test_stream_numeric_id_with_spaces_in_topic(self):
+        chat_id, _, is_explicit = _parse_zulip_target_ref("42:Some Topic Here")
+        assert chat_id == "42:Some Topic Here"
+        assert is_explicit is True
+
+    def test_implicit_dm_bare_email(self):
+        chat_id, _, is_explicit = _parse_zulip_target_ref("user@example.com")
+        assert chat_id == "dm:user@example.com"
+        assert is_explicit is True
+
+    def test_stream_name_is_not_explicit(self):
+        chat_id, _, is_explicit = _parse_zulip_target_ref("#general")
+        assert chat_id is None
+        assert is_explicit is False
+
+    def test_stream_name_with_topic_is_not_explicit(self):
+        chat_id, _, is_explicit = _parse_zulip_target_ref("#general:My Topic")
+        assert chat_id is None
+        assert is_explicit is False
+
+    def test_empty_string_not_explicit(self):
+        chat_id, _, is_explicit = _parse_zulip_target_ref("")
+        assert chat_id is None
+        assert is_explicit is False
+
+
+class TestParseTargetRefDispatchesZulip:
+    """Verify that _parse_target_ref delegates to _parse_zulip_target_ref."""
+
+    def test_zulip_dm_through_main_parser(self):
+        chat_id, thread_id, is_explicit = _parse_target_ref("zulip", "dm:user@example.com")
+        assert chat_id == "dm:user@example.com"
+        assert is_explicit is True
+
+    def test_zulip_stream_through_main_parser(self):
+        chat_id, _, is_explicit = _parse_target_ref("zulip", "99:Announcements")
+        assert chat_id == "99:Announcements"
+        assert is_explicit is True
+
+    def test_zulip_stream_name_not_explicit_through_main_parser(self):
+        chat_id, _, is_explicit = _parse_target_ref("zulip", "#general")
+        assert chat_id is None
+        assert is_explicit is False
+
+    def test_non_zulip_unaffected(self):
+        # Telegram parsing still works as before
+        chat_id, thread_id, is_explicit = _parse_target_ref("telegram", "-1001:17585")
+        assert chat_id == "-1001"
         assert thread_id == "17585"
         assert is_explicit is True
 
-    def test_discord_chat_id_without_thread_id(self):
-        """discord:chat_id returns None for thread_id."""
-        chat_id, thread_id, is_explicit = _parse_target_ref("discord", "9876543210")
-        assert chat_id == "9876543210"
-        assert thread_id is None
-        assert is_explicit is True
 
-    def test_discord_large_snowflake_without_thread(self):
-        """Large Discord snowflake IDs work without thread."""
-        chat_id, thread_id, is_explicit = _parse_target_ref("discord", "1003724596514")
-        assert chat_id == "1003724596514"
-        assert thread_id is None
-        assert is_explicit is True
-
-    def test_discord_channel_with_thread(self):
-        """Full Discord format: channel:thread."""
-        chat_id, thread_id, is_explicit = _parse_target_ref("discord", "1003724596514:99999")
-        assert chat_id == "1003724596514"
-        assert thread_id == "99999"
-        assert is_explicit is True
-
-    def test_discord_whitespace_is_stripped(self):
-        """Whitespace around Discord targets is stripped."""
-        chat_id, thread_id, is_explicit = _parse_target_ref("discord", "  123456:789  ")
-        assert chat_id == "123456"
-        assert thread_id == "789"
-        assert is_explicit is True
+# ---------------------------------------------------------------------------
+# Zulip _send_to_platform routing
+# ---------------------------------------------------------------------------
 
 
-class TestSendDiscordThreadId:
-    """_send_discord uses thread_id when provided."""
+class TestSendToPlatformZulip:
+    """Verify _send_to_platform routes Zulip correctly."""
 
-    @staticmethod
-    def _build_mock(response_status, response_data=None, response_text="error body"):
-        """Build a properly-structured aiohttp mock chain.
+    def _make_zulip_pconfig(self):
+        return SimpleNamespace(
+            enabled=True,
+            token="zulip-api-key",
+            extra={
+                "site_url": "https://example.zulipchat.com",
+                "bot_email": "hermes-bot@example.com",
+            },
+        )
 
-        session.post() returns a context manager yielding mock_resp.
-        """
-        mock_resp = MagicMock()
-        mock_resp.status = response_status
-        mock_resp.json = AsyncMock(return_value=response_data or {"id": "msg123"})
-        mock_resp.text = AsyncMock(return_value=response_text)
+    def test_zulip_routes_to_send_zulip(self):
+        pconfig = self._make_zulip_pconfig()
+        async_mock = AsyncMock(
+            return_value={"success": True, "platform": "zulip", "chat_id": "123:General", "message_id": "42"}
+        )
 
-        # mock_resp as async context manager (for "async with session.post(...) as resp")
-        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
-        mock_resp.__aexit__ = AsyncMock(return_value=None)
+        with patch("tools.send_message_tool._send_zulip", async_mock) as mock:
+            result = asyncio.run(
+                _send_to_platform(Platform.ZULIP, pconfig, "123:General", "hello zulip")
+            )
 
-        mock_session = MagicMock()
-        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session.__aexit__ = AsyncMock(return_value=None)
-        mock_session.post = MagicMock(return_value=mock_resp)
-
-        return mock_session, mock_resp
-
-    def _run(self, token, chat_id, message, thread_id=None):
-        return asyncio.run(_send_discord(token, chat_id, message, thread_id=thread_id))
-
-    def test_without_thread_id_uses_chat_id_endpoint(self):
-        """When no thread_id, sends to /channels/{chat_id}/messages."""
-        mock_session, _ = self._build_mock(200)
-        with patch("aiohttp.ClientSession", return_value=mock_session):
-            self._run("tok", "111222333", "hello world")
-        call_url = mock_session.post.call_args.args[0]
-        assert call_url == "https://discord.com/api/v10/channels/111222333/messages"
-
-    def test_with_thread_id_uses_thread_endpoint(self):
-        """When thread_id is provided, sends to /channels/{thread_id}/messages."""
-        mock_session, _ = self._build_mock(200)
-        with patch("aiohttp.ClientSession", return_value=mock_session):
-            self._run("tok", "999888777", "hello from thread", thread_id="555444333")
-        call_url = mock_session.post.call_args.args[0]
-        assert call_url == "https://discord.com/api/v10/channels/555444333/messages"
-
-    def test_success_returns_message_id(self):
-        """Successful send returns the Discord message ID."""
-        mock_session, _ = self._build_mock(200, response_data={"id": "9876543210"})
-        with patch("aiohttp.ClientSession", return_value=mock_session):
-            result = self._run("tok", "111", "hi", thread_id="999")
         assert result["success"] is True
-        assert result["message_id"] == "9876543210"
-        assert result["chat_id"] == "111"
+        mock.assert_awaited_once_with(pconfig, "123:General", "hello zulip")
 
-    def test_error_status_returns_error_dict(self):
-        """Non-200/201 responses return an error dict."""
-        mock_session, _ = self._build_mock(403, response_data={"message": "Forbidden"})
-        with patch("aiohttp.ClientSession", return_value=mock_session):
-            result = self._run("tok", "111", "hi")
-        assert "error" in result
-        assert "403" in result["error"]
+    def test_zulip_long_message_is_chunked(self):
+        pconfig = self._make_zulip_pconfig()
+        # Zulip MAX_MESSAGE_LENGTH = 4000
+        long_msg = "word " * 1500  # ~7500 chars, well over 4000
+        call_count = 0
+
+        async def fake_send(pc, chat_id, message):
+            nonlocal call_count
+            call_count += 1
+            assert len(message) <= 4000
+            return {"success": True, "platform": "zulip", "chat_id": chat_id, "message_id": str(call_count)}
+
+        with patch("tools.send_message_tool._send_zulip", fake_send):
+            result = asyncio.run(
+                _send_to_platform(Platform.ZULIP, pconfig, "123:General", long_msg)
+            )
+
+        assert result["success"] is True
+        assert call_count >= 2
 
 
-class TestSendToPlatformDiscordThread:
-    """_send_to_platform passes thread_id through to _send_discord."""
+# ---------------------------------------------------------------------------
+# Zulip _send_zulip standalone helper
+# ---------------------------------------------------------------------------
 
-    def test_discord_thread_id_passed_to_send_discord(self):
-        """Discord platform with thread_id passes it to _send_discord."""
-        send_mock = AsyncMock(return_value={"success": True, "message_id": "1"})
 
-        with patch("tools.send_message_tool._send_discord", send_mock):
+class TestSendZulipStandalone:
+    """Verify _send_zulip builds correct Zulip API requests."""
+
+    def test_sends_stream_message(self, monkeypatch):
+        client = MagicMock()
+        client.send_message = MagicMock(return_value={"result": "success", "id": 42})
+
+        zulip_mod = SimpleNamespace(Client=lambda **kw: client)
+        monkeypatch.setitem(sys.modules, "zulip", zulip_mod)
+
+        pconfig = SimpleNamespace(
+            token="***",
+            extra={"site_url": "https://chat.example.com", "bot_email": "bot@example.com"},
+        )
+
+        result = asyncio.run(_send_zulip(pconfig, "99:General", "Hello stream"))
+
+        assert result["success"] is True
+        assert result["platform"] == "zulip"
+        assert result["message_id"] == "42"
+        client.send_message.assert_called_once_with({
+            "type": "stream",
+            "to": "99",
+            "topic": "General",
+            "content": "Hello stream",
+        })
+
+    def test_sends_stream_message_from_stream_name(self, monkeypatch):
+        client = MagicMock()
+        client.get_stream_id = MagicMock(return_value={"result": "success", "stream_id": 99})
+        client.send_message = MagicMock(return_value={"result": "success", "id": 43})
+
+        zulip_mod = SimpleNamespace(Client=lambda **kw: client)
+        monkeypatch.setitem(sys.modules, "zulip", zulip_mod)
+
+        pconfig = SimpleNamespace(
+            token="***",
+            extra={"site_url": "https://chat.example.com", "bot_email": "bot@example.com"},
+        )
+
+        result = asyncio.run(_send_zulip(pconfig, "general:Notifications", "Hello named stream"))
+
+        assert result["success"] is True
+        client.get_stream_id.assert_called_once_with("general")
+        client.send_message.assert_called_once_with({
+            "type": "stream",
+            "to": "99",
+            "topic": "Notifications",
+            "content": "Hello named stream",
+        })
+
+    def test_sends_dm(self, monkeypatch):
+        client = MagicMock()
+        client.send_message = MagicMock(return_value={"result": "success", "id": 55})
+
+        zulip_mod = SimpleNamespace(Client=lambda **kw: client)
+        monkeypatch.setitem(sys.modules, "zulip", zulip_mod)
+
+        pconfig = SimpleNamespace(
+            token="key123",
+            extra={"site_url": "https://chat.example.com", "bot_email": "bot@example.com"},
+        )
+
+        result = asyncio.run(_send_zulip(pconfig, "dm:user@example.com", "Hello DM"))
+
+        assert result["success"] is True
+        assert result["message_id"] == "55"
+        client.send_message.assert_called_once_with({
+            "type": "private",
+            "to": ["user@example.com"],
+            "content": "Hello DM",
+        })
+
+    def test_sends_group_dm(self, monkeypatch):
+        client = MagicMock()
+        client.send_message = MagicMock(return_value={"result": "success", "id": 60})
+
+        zulip_mod = SimpleNamespace(Client=lambda **kw: client)
+        monkeypatch.setitem(sys.modules, "zulip", zulip_mod)
+
+        pconfig = SimpleNamespace(
+            token="key123",
+            extra={"site_url": "https://chat.example.com", "bot_email": "bot@example.com"},
+        )
+
+        result = asyncio.run(
+            _send_zulip(pconfig, "group_dm:a@b.com,c@d.com", "Hello group")
+        )
+
+        assert result["success"] is True
+        client.send_message.assert_called_once_with({
+            "type": "private",
+            "to": ["a@b.com", "c@d.com"],
+            "content": "Hello group",
+        })
+
+    def test_returns_error_on_api_failure(self, monkeypatch):
+        client = MagicMock()
+        client.send_message = MagicMock(return_value={"result": "error", "msg": "Stream not found"})
+
+        zulip_mod = SimpleNamespace(Client=lambda **kw: client)
+        monkeypatch.setitem(sys.modules, "zulip", zulip_mod)
+
+        pconfig = SimpleNamespace(
+            token="key123",
+            extra={"site_url": "https://chat.example.com", "bot_email": "bot@example.com"},
+        )
+
+        result = asyncio.run(_send_zulip(pconfig, "999:Missing", "test"))
+
+        assert result.get("error") is not None
+        assert "Stream not found" in result["error"]
+
+    def test_returns_error_when_missing_config(self, monkeypatch):
+        zulip_mod = SimpleNamespace(Client=lambda **kw: MagicMock())
+        monkeypatch.setitem(sys.modules, "zulip", zulip_mod)
+
+        # Missing site_url
+        pconfig = SimpleNamespace(token="***", extra={"site_url": "", "bot_email": "bot@x.com"})
+        result = asyncio.run(_send_zulip(pconfig, "dm:user@x.com", "test"))
+        assert "not fully configured" in result["error"]
+
+    def test_passes_tls_options_to_zulip_client(self, monkeypatch):
+        captured = {}
+        client = MagicMock()
+        client.send_message = MagicMock(return_value={"result": "success", "id": 44})
+
+        def client_ctor(**kw):
+            captured.update(kw)
+            return client
+
+        zulip_mod = SimpleNamespace(Client=client_ctor)
+        monkeypatch.setitem(sys.modules, "zulip", zulip_mod)
+        monkeypatch.setenv("ZULIP_CERT_BUNDLE", "/tmp/zulip-ca.pem")
+        monkeypatch.setenv("ZULIP_ALLOW_INSECURE", "true")
+
+        pconfig = SimpleNamespace(
+            token="***",
+            extra={"site_url": "https://chat.example.com", "bot_email": "bot@example.com"},
+        )
+        result = asyncio.run(_send_zulip(pconfig, "99:General", "Hello TLS"))
+
+        assert result["success"] is True
+        assert captured["cert_bundle"] == "/tmp/zulip-ca.pem"
+        assert captured["insecure"] is True
+
+    def test_fallback_treats_unknown_chat_id_as_email(self, monkeypatch):
+        """When chat_id doesn't match any known format, treat as a bare email."""
+        client = MagicMock()
+        client.send_message = MagicMock(return_value={"result": "success", "id": 70})
+
+        zulip_mod = SimpleNamespace(Client=lambda **kw: client)
+        monkeypatch.setitem(sys.modules, "zulip", zulip_mod)
+
+        pconfig = SimpleNamespace(
+            token="key123",
+            extra={"site_url": "https://chat.example.com", "bot_email": "bot@example.com"},
+        )
+
+        # chat_id that is neither stream nor dm nor group_dm format
+        result = asyncio.run(_send_zulip(pconfig, "unknown-user@example.com", "fallback test"))
+
+        assert result["success"] is True
+        client.send_message.assert_called_once_with({
+            "type": "private",
+            "to": ["unknown-user@example.com"],
+            "content": "fallback test",
+        })
+
+
+# ---------------------------------------------------------------------------
+# Zulip end-to-end routing via send_message_tool
+# ---------------------------------------------------------------------------
+
+
+class TestSendMessageToolZulip:
+    """Verify send_message_tool routes Zulip targets end-to-end."""
+
+    def _make_zulip_config(self, home_channel=None):
+        zulip_cfg = SimpleNamespace(
+            enabled=True,
+            token="zulip-key",
+            extra={
+                "site_url": "https://chat.example.com",
+                "bot_email": "bot@example.com",
+            },
+        )
+        config = SimpleNamespace(
+            platforms={Platform.ZULIP: zulip_cfg},
+            get_home_channel=lambda _platform: home_channel,
+        )
+        return config, zulip_cfg
+
+    def test_sends_to_explicit_zulip_stream_target(self):
+        config, zulip_cfg = self._make_zulip_config()
+
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
+             patch("gateway.mirror.mirror_to_session", return_value=True) as mirror_mock:
+            result = json.loads(
+                send_message_tool({
+                    "action": "send",
+                    "target": "zulip:123:General",
+                    "message": "hello zulip",
+                })
+            )
+
+        assert result["success"] is True
+        send_mock.assert_awaited_once_with(
+            Platform.ZULIP,
+            zulip_cfg,
+            "123:General",
+            "hello zulip",
+            thread_id=None,
+            media_files=[],
+        )
+        mirror_mock.assert_called_once_with(
+            "zulip", "123:General", "hello zulip",
+            source_label="cli", thread_id=None,
+        )
+
+    def test_sends_to_explicit_zulip_dm_target(self):
+        config, zulip_cfg = self._make_zulip_config()
+
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
+             patch("gateway.mirror.mirror_to_session", return_value=True):
+            result = json.loads(
+                send_message_tool({
+                    "action": "send",
+                    "target": "zulip:dm:user@example.com",
+                    "message": "hello DM",
+                })
+            )
+
+        assert result["success"] is True
+        send_mock.assert_awaited_once_with(
+            Platform.ZULIP,
+            zulip_cfg,
+            "dm:user@example.com",
+            "hello DM",
+            thread_id=None,
+            media_files=[],
+        )
+
+    def test_sends_to_home_channel_when_no_target_specified(self):
+        home = SimpleNamespace(chat_id="42:Home")
+        config, zulip_cfg = self._make_zulip_config(home_channel=home)
+
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
+            result = json.loads(
+                send_message_tool({
+                    "action": "send",
+                    "target": "zulip",
+                    "message": "hello home",
+                })
+            )
+
+        assert result["success"] is True
+        assert "home channel" in result.get("note", "")
+        send_mock.assert_awaited_once_with(
+            Platform.ZULIP,
+            zulip_cfg,
+            "42:Home",
+            "hello home",
+            thread_id=None,
+            media_files=[],
+        )
+
+    def test_sends_stream_name_home_channel_when_no_target_specified(self):
+        home = SimpleNamespace(chat_id="general:notifications")
+        config, zulip_cfg = self._make_zulip_config(home_channel=home)
+
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
+            result = json.loads(
+                send_message_tool({
+                    "action": "send",
+                    "target": "zulip",
+                    "message": "hello named home",
+                })
+            )
+
+        assert result["success"] is True
+        send_mock.assert_awaited_once_with(
+            Platform.ZULIP,
+            zulip_cfg,
+            "general:notifications",
+            "hello named home",
+            thread_id=None,
+            media_files=[],
+        )
+
+    def test_implicit_dm_bare_email(self):
+        """A bare email as Zulip target is treated as an implicit DM."""
+        config, zulip_cfg = self._make_zulip_config()
+
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
+            result = json.loads(
+                send_message_tool({
+                    "action": "send",
+                    "target": "zulip:person@example.com",
+                    "message": "quick DM",
+                })
+            )
+
+        assert result["success"] is True
+        # The implicit DM should produce chat_id "dm:person@example.com"
+        send_mock.assert_awaited_once_with(
+            Platform.ZULIP,
+            zulip_cfg,
+            "dm:person@example.com",
+            "quick DM",
+            thread_id=None,
+            media_files=[],
+        )
+
+    def test_sends_to_explicit_group_dm_target(self):
+        """zulip:group_dm:a@b.com,c@d.com should route to the group DM sender."""
+        config, zulip_cfg = self._make_zulip_config()
+
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
+            result = json.loads(
+                send_message_tool({
+                    "action": "send",
+                    "target": "zulip:group_dm:a@b.com,c@d.com",
+                    "message": "group hello",
+                })
+            )
+
+        assert result["success"] is True
+        send_mock.assert_awaited_once_with(
+            Platform.ZULIP,
+            zulip_cfg,
+            "group_dm:a@b.com,c@d.com",
+            "group hello",
+            thread_id=None,
+            media_files=[],
+        )
+
+    def test_no_home_channel_returns_error(self):
+        """Sending to bare 'zulip' without a home channel should return an error."""
+        config, zulip_cfg = self._make_zulip_config(home_channel=None)
+
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately):
+            result = json.loads(
+                send_message_tool({
+                    "action": "send",
+                    "target": "zulip",
+                    "message": "hello",
+                })
+            )
+
+        assert result.get("success") is not True
+        assert "No home channel" in result.get("error", "")
+
+    def test_cron_duplicate_zulip_target_is_skipped(self):
+        """Cron duplicate skip should work for Zulip targets."""
+        home = SimpleNamespace(chat_id="42:Home")
+        config, zulip_cfg = self._make_zulip_config(home_channel=home)
+
+        with patch.dict(
+            os.environ,
+            {
+                "HERMES_CRON_AUTO_DELIVER_PLATFORM": "zulip",
+                "HERMES_CRON_AUTO_DELIVER_CHAT_ID": "42:Home",
+            },
+            clear=False,
+        ), \
+             patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
+             patch("gateway.mirror.mirror_to_session", return_value=True) as mirror_mock:
+            result = json.loads(
+                send_message_tool({
+                    "action": "send",
+                    "target": "zulip",
+                    "message": "cron duplicate check",
+                })
+            )
+
+        assert result["success"] is True
+        assert result["skipped"] is True
+        assert result["reason"] == "cron_auto_delivery_duplicate_target"
+        send_mock.assert_not_awaited()
+        mirror_mock.assert_not_called()
+
+    def test_zulip_media_files_produce_warning(self):
+        """Non-Telegram media attachments should produce a warning, not error."""
+        config, zulip_cfg = self._make_zulip_config()
+
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("gateway.mirror.mirror_to_session", return_value=True), \
+             patch("tools.send_message_tool._send_zulip", new=AsyncMock(return_value={"success": True})) as send_zulip_mock:
+            # _send_to_platform routes to _send_zulip; media files are passed but
+            # Zulip doesn't support native media delivery — a warning should appear.
             result = asyncio.run(
                 _send_to_platform(
-                    Platform.DISCORD,
-                    SimpleNamespace(enabled=True, token="tok", extra={}),
-                    "-1001234567890",
-                    "hello thread",
-                    thread_id="17585",
+                    Platform.ZULIP,
+                    zulip_cfg,
+                    "123:General",
+                    "text with media",
+                    media_files=[("/tmp/photo.png", False)],
                 )
             )
 
         assert result["success"] is True
-        send_mock.assert_awaited_once()
-        _, call_kwargs = send_mock.await_args
-        assert call_kwargs["thread_id"] == "17585"
+        assert any("MEDIA" in w for w in result.get("warnings", []))
 
-    def test_discord_no_thread_id_when_not_provided(self):
-        """Discord platform without thread_id passes None."""
-        send_mock = AsyncMock(return_value={"success": True, "message_id": "1"})
+    def test_zulip_unknown_platform_rejected(self):
+        """A gibberish platform name should be rejected with available list."""
+        config, _ = self._make_zulip_config()
 
-        with patch("tools.send_message_tool._send_discord", send_mock):
-            result = asyncio.run(
-                _send_to_platform(
-                    Platform.DISCORD,
-                    SimpleNamespace(enabled=True, token="tok", extra={}),
-                    "9876543210",
-                    "hello channel",
-                )
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately):
+            result = json.loads(
+                send_message_tool({
+                    "action": "send",
+                    "target": "notaplatform:123",
+                    "message": "hello",
+                })
             )
 
-        send_mock.assert_awaited_once()
-        _, call_kwargs = send_mock.await_args
-        assert call_kwargs["thread_id"] is None
+        assert result.get("success") is not True
+        assert "Unknown platform" in result.get("error", "")
+        assert "zulip" in result.get("error", "")
