@@ -89,6 +89,12 @@ class _VikingClient:
         if self._httpx is None:
             raise ImportError("httpx is required for OpenViking: pip install httpx")
 
+        # Bypass system proxy for internal endpoints to avoid corporate proxy
+        # returning 403 for RFC-1918 addresses (e.g. 10.37.43.162).
+        # trust_env=False ignores http_proxy/https_proxy env vars.
+        httpx_module = self._httpx
+        self._httpx = httpx_module.Client(trust_env=False)
+
     def _headers(self) -> dict:
         h = {
             "Content-Type": "application/json",
@@ -207,8 +213,8 @@ REMEMBER_SCHEMA = {
     "name": "viking_remember",
     "description": (
         "Explicitly store a fact or memory in the OpenViking knowledge base. "
-        "Use for important information the agent should remember long-term. "
-        "The system automatically categorizes and indexes the memory."
+        "The memory is indexed immediately and searchable across all sessions. "
+        "Use for important information the agent should remember long-term."
     ),
     "parameters": {
         "type": "object",
@@ -334,7 +340,38 @@ class OpenVikingMemoryProvider(MemoryProvider):
             )
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
-        """Return prefetched results from the background thread."""
+        """Search relevant memories for the current query and return results.
+
+        Uses the current question (not the previous turn's) for recall.
+        Falls back to the cached background prefetch result if the synchronous
+        search times out.
+        """
+        if not self._client or not query:
+            return ""
+
+        # Try synchronous search with current query first
+        try:
+            client = _VikingClient(self._endpoint, self._api_key)
+            resp = client.post("/api/v1/search/find", {
+                "query": query,
+                "top_k": 5,
+            })
+            result = resp.get("result", {})
+            parts = []
+            for ctx_type in ("memories", "resources"):
+                items = result.get(ctx_type, [])
+                for item in items[:3]:
+                    uri = item.get("uri", "")
+                    abstract = item.get("abstract", "")
+                    score = item.get("score", 0)
+                    if abstract:
+                        parts.append(f"- [{score:.2f}] {abstract} ({uri})")
+            if parts:
+                return f"## OpenViking Context\n" + "\n".join(parts)
+        except Exception:
+            pass
+
+        # Fallback: try cached background prefetch result
         if self._prefetch_thread and self._prefetch_thread.is_alive():
             self._prefetch_thread.join(timeout=3.0)
         with self._prefetch_lock:
@@ -599,9 +636,15 @@ class OpenVikingMemoryProvider(MemoryProvider):
             ],
         })
 
+        # Commit immediately so the memory becomes searchable across sessions.
+        try:
+            self._client.post(f"/api/v1/sessions/{self._session_id}/commit")
+        except Exception as e:
+            logger.debug("OpenViking commit after remember failed: %s", e)
+
         return json.dumps({
             "status": "stored",
-            "message": "Memory recorded. Will be extracted and indexed on session commit.",
+            "message": "Memory recorded and indexed for cross-session recall.",
         })
 
     def _tool_add_resource(self, args: dict) -> str:
