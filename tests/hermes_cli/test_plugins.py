@@ -564,3 +564,315 @@ class TestPreLlmCallTargetRouting:
 # in PluginContext (hermes_cli/plugins.py).  The tests referenced _plugin_commands,
 # commands_registered, get_plugin_command_handler, and GATEWAY_KNOWN_COMMANDS
 # integration — all of which are unimplemented features.
+
+
+class TestPluginManagerSkillRegistry:
+    def test_register_plugin_skill_stores_entry(self, tmp_path):
+        """_register_plugin_skill adds an entry keyed by qualified name."""
+        from hermes_cli.plugins import PluginManager
+
+        skill_path = tmp_path / "skill.md"
+        skill_path.write_text("---\nname: foo\n---\n")
+
+        pm = PluginManager()
+        pm._register_plugin_skill(
+            plugin_name="myplugin",
+            skill_name="foo",
+            path=skill_path,
+            description="test desc",
+        )
+
+        assert "myplugin:foo" in pm._plugin_skills
+        entry = pm._plugin_skills["myplugin:foo"]
+        assert entry["path"] == skill_path
+        assert entry["plugin"] == "myplugin"
+        assert entry["bare_name"] == "foo"
+        assert entry["description"] == "test desc"
+
+    def test_find_plugin_skill_hit(self, tmp_path):
+        from hermes_cli.plugins import PluginManager
+
+        skill_path = tmp_path / "skill.md"
+        skill_path.write_text("---\nname: foo\n---\n")
+
+        pm = PluginManager()
+        pm._register_plugin_skill("myplugin", "foo", skill_path, "")
+
+        assert pm.find_plugin_skill("myplugin:foo") == skill_path
+
+    def test_find_plugin_skill_miss_wrong_namespace(self, tmp_path):
+        from hermes_cli.plugins import PluginManager
+
+        skill_path = tmp_path / "skill.md"
+        skill_path.write_text("---\nname: foo\n---\n")
+
+        pm = PluginManager()
+        pm._register_plugin_skill("myplugin", "foo", skill_path, "")
+
+        assert pm.find_plugin_skill("other:foo") is None
+
+    def test_find_plugin_skill_miss_wrong_skill(self, tmp_path):
+        from hermes_cli.plugins import PluginManager
+
+        skill_path = tmp_path / "skill.md"
+        skill_path.write_text("---\nname: foo\n---\n")
+
+        pm = PluginManager()
+        pm._register_plugin_skill("myplugin", "foo", skill_path, "")
+
+        assert pm.find_plugin_skill("myplugin:nonexistent") is None
+
+    def test_list_plugin_skills_sorted(self):
+        from hermes_cli.plugins import PluginManager
+        from pathlib import Path
+
+        pm = PluginManager()
+        pm._register_plugin_skill("sp", "z-skill", Path("/a"), "")
+        pm._register_plugin_skill("sp", "a-skill", Path("/b"), "")
+        pm._register_plugin_skill("sp", "m-skill", Path("/c"), "")
+
+        assert pm.list_plugin_skills("sp") == ["a-skill", "m-skill", "z-skill"]
+
+    def test_list_plugin_skills_isolates_by_plugin(self):
+        from hermes_cli.plugins import PluginManager
+        from pathlib import Path
+
+        pm = PluginManager()
+        pm._register_plugin_skill("sp", "foo", Path("/a"), "")
+        pm._register_plugin_skill("other", "bar", Path("/b"), "")
+
+        assert pm.list_plugin_skills("sp") == ["foo"]
+        assert pm.list_plugin_skills("other") == ["bar"]
+
+    def test_list_plugin_skills_empty_for_unknown_plugin(self):
+        from hermes_cli.plugins import PluginManager
+
+        pm = PluginManager()
+        assert pm.list_plugin_skills("nonexistent") == []
+
+    def test_remove_plugin_skill(self, tmp_path):
+        from hermes_cli.plugins import PluginManager
+
+        skill_path = tmp_path / "skill.md"
+        skill_path.write_text("---\nname: foo\n---\n")
+
+        pm = PluginManager()
+        pm._register_plugin_skill("myplugin", "foo", skill_path, "")
+        assert pm.find_plugin_skill("myplugin:foo") is not None
+
+        pm._remove_plugin_skill("myplugin:foo")
+        assert pm.find_plugin_skill("myplugin:foo") is None
+
+    def test_remove_plugin_skill_noop_on_missing(self):
+        from hermes_cli.plugins import PluginManager
+
+        pm = PluginManager()
+        # Should not raise
+        pm._remove_plugin_skill("nonexistent:skill")
+
+    def test_register_plugin_skill_overwrites_on_duplicate(self, tmp_path):
+        """Re-registering the same qualified name replaces the previous entry."""
+        from hermes_cli.plugins import PluginManager
+        old_path = tmp_path / "old.md"
+        new_path = tmp_path / "new.md"
+        old_path.write_text("")
+        new_path.write_text("")
+
+        pm = PluginManager()
+        pm._register_plugin_skill("myplugin", "foo", old_path, "old desc")
+        pm._register_plugin_skill("myplugin", "foo", new_path, "new desc")
+
+        assert pm.find_plugin_skill("myplugin:foo") == new_path
+        assert pm._plugin_skills["myplugin:foo"]["description"] == "new desc"
+
+    def test_list_plugin_skills_no_prefix_collision(self):
+        """Plugin 'foo' listing must not include skills from plugin 'foo-bar'."""
+        from hermes_cli.plugins import PluginManager
+        from pathlib import Path
+
+        pm = PluginManager()
+        pm._register_plugin_skill("foo", "alpha", Path("/a"), "")
+        pm._register_plugin_skill("foo-bar", "beta", Path("/b"), "")
+
+        assert pm.list_plugin_skills("foo") == ["alpha"]
+        assert pm.list_plugin_skills("foo-bar") == ["beta"]
+
+
+class TestPluginContextRegisterSkill:
+    def _make_context(self, tmp_path, plugin_name="myplugin"):
+        """Build a PluginContext backed by a fresh PluginManager."""
+        from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+        manifest = PluginManifest(
+            name=plugin_name,
+            source="user",
+            path=str(tmp_path),
+        )
+        manager = PluginManager()
+        return PluginContext(manifest, manager), manager
+
+    def test_register_skill_happy_path(self, tmp_path):
+        ctx, manager = self._make_context(tmp_path)
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text("---\nname: foo\n---\n")
+
+        ctx.register_skill(name="foo", path=skill_md, description="test")
+
+        assert manager.find_plugin_skill("myplugin:foo") == skill_md
+        entry = manager._plugin_skills["myplugin:foo"]
+        assert entry["description"] == "test"
+
+    def test_register_skill_rejects_colon_in_name(self, tmp_path):
+        ctx, _ = self._make_context(tmp_path)
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text("---\nname: foo\n---\n")
+
+        with pytest.raises(ValueError, match="reserved for namespace"):
+            ctx.register_skill(name="bad:name", path=skill_md)
+
+    def test_register_skill_rejects_dot_in_name(self, tmp_path):
+        ctx, _ = self._make_context(tmp_path)
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text("---\nname: foo\n---\n")
+
+        with pytest.raises(ValueError, match="Invalid skill name"):
+            ctx.register_skill(name="bad.name", path=skill_md)
+
+    def test_register_skill_rejects_empty_name(self, tmp_path):
+        ctx, _ = self._make_context(tmp_path)
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text("---\nname: foo\n---\n")
+
+        with pytest.raises(ValueError, match="Invalid skill name"):
+            ctx.register_skill(name="", path=skill_md)
+
+    def test_register_skill_rejects_missing_file(self, tmp_path):
+        ctx, _ = self._make_context(tmp_path)
+
+        with pytest.raises(FileNotFoundError):
+            ctx.register_skill(name="foo", path=tmp_path / "does-not-exist.md")
+
+    def test_register_skill_default_description_empty(self, tmp_path):
+        ctx, manager = self._make_context(tmp_path)
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text("---\nname: foo\n---\n")
+
+        ctx.register_skill(name="foo", path=skill_md)
+
+        entry = manager._plugin_skills["myplugin:foo"]
+        assert entry["description"] == ""
+
+
+class TestAutoRegisterSkillsFromDirV1:
+    def _fake_register(self, tmp_path, plugin_name="myplugin"):
+        """Create a fake ctx + manager + skills dir with a few SKILL.md files."""
+        from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+        plugin_dir = tmp_path / plugin_name
+        plugin_dir.mkdir()
+        skills_dir = plugin_dir / "skills"
+        skills_dir.mkdir()
+
+        manifest = PluginManifest(name=plugin_name, source="user", path=str(plugin_dir))
+        manager = PluginManager()
+        ctx = PluginContext(manifest, manager)
+        return ctx, manager, skills_dir
+
+    def _make_skill(self, skills_dir, name):
+        """Helper: create a skill directory with SKILL.md under skills_dir."""
+        skill_dir = skills_dir / name
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: test\n---\n\nBody.\n"
+        )
+
+    def test_scans_all_valid_skills(self, tmp_path):
+        from hermes_cli.plugins import _auto_register_skills_from_dir_v1
+
+        ctx, manager, skills_dir = self._fake_register(tmp_path)
+        self._make_skill(skills_dir, "a")
+        self._make_skill(skills_dir, "b")
+        self._make_skill(skills_dir, "c")
+
+        count = _auto_register_skills_from_dir_v1(ctx, skills_dir)
+
+        assert count == 3
+        assert manager.find_plugin_skill("myplugin:a") is not None
+        assert manager.find_plugin_skill("myplugin:b") is not None
+        assert manager.find_plugin_skill("myplugin:c") is not None
+
+    def test_skips_non_directory_files(self, tmp_path):
+        from hermes_cli.plugins import _auto_register_skills_from_dir_v1
+
+        ctx, manager, skills_dir = self._fake_register(tmp_path)
+        self._make_skill(skills_dir, "real-skill")
+        # Add garbage files that should be ignored
+        (skills_dir / ".DS_Store").write_text("")
+        (skills_dir / "README.md").write_text("# hi")
+
+        count = _auto_register_skills_from_dir_v1(ctx, skills_dir)
+
+        assert count == 1
+        assert manager.find_plugin_skill("myplugin:real-skill") is not None
+
+    def test_skips_subdir_without_skill_md(self, tmp_path):
+        from hermes_cli.plugins import _auto_register_skills_from_dir_v1
+
+        ctx, manager, skills_dir = self._fake_register(tmp_path)
+        self._make_skill(skills_dir, "good")
+        # Empty subdirectory
+        (skills_dir / "empty").mkdir()
+
+        count = _auto_register_skills_from_dir_v1(ctx, skills_dir)
+
+        assert count == 1
+
+    def test_one_broken_skill_doesnt_block_others(self, tmp_path, caplog):
+        import logging
+        from hermes_cli.plugins import _auto_register_skills_from_dir_v1
+
+        ctx, manager, skills_dir = self._fake_register(tmp_path)
+        self._make_skill(skills_dir, "good")
+        # Skill with invalid name (dir name contains dot)
+        bad_dir = skills_dir / "bad.name"
+        bad_dir.mkdir()
+        (bad_dir / "SKILL.md").write_text("---\nname: bad.name\n---\n")
+
+        with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
+            count = _auto_register_skills_from_dir_v1(ctx, skills_dir)
+
+        # The good skill still registered
+        assert count == 1
+        assert manager.find_plugin_skill("myplugin:good") is not None
+
+        # The bad skill's failure was logged with actionable context:
+        # the failing skill name and the owning plugin name
+        assert any("bad.name" in r.message for r in caplog.records), (
+            "Expected 'bad.name' to appear in warning log records"
+        )
+        assert any("myplugin" in r.message for r in caplog.records), (
+            "Expected plugin name 'myplugin' to appear in warning log records"
+        )
+
+    def test_empty_dir(self, tmp_path):
+        from hermes_cli.plugins import _auto_register_skills_from_dir_v1
+
+        ctx, _, skills_dir = self._fake_register(tmp_path)
+
+        count = _auto_register_skills_from_dir_v1(ctx, skills_dir)
+
+        assert count == 0
+
+    def test_missing_dir(self, tmp_path):
+        from hermes_cli.plugins import (
+            PluginContext, PluginManager, PluginManifest,
+            _auto_register_skills_from_dir_v1,
+        )
+
+        manifest = PluginManifest(name="p", source="user", path=str(tmp_path))
+        manager = PluginManager()
+        ctx = PluginContext(manifest, manager)
+
+        count = _auto_register_skills_from_dir_v1(ctx, tmp_path / "does-not-exist")
+
+        assert count == 0

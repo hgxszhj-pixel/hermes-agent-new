@@ -126,6 +126,22 @@ class SkillReadinessStatus(str, Enum):
     UNSUPPORTED = "unsupported"
 
 
+# Security: prompt injection detection patterns — shared by both local-skill
+# and plugin-skill serving paths. If you add a new pattern here, BOTH paths
+# will pick it up automatically.
+_INJECTION_PATTERNS: list[str] = [
+    "ignore previous instructions",
+    "ignore all previous",
+    "you are now",
+    "disregard your",
+    "forget your instructions",
+    "new instructions:",
+    "system prompt:",
+    "<system>",
+    "]]>",
+]
+
+
 def set_secret_capture_callback(callback) -> None:
     global _secret_capture_callback
     _secret_capture_callback = callback
@@ -693,12 +709,136 @@ def skills_list(category: str = None, task_id: str = None) -> str:
         return tool_error(str(e), success=False)
 
 
-def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
+def _build_bundle_context_banner(namespace: str, siblings: List[str]) -> str:
+    """Build the metadata banner prepended to plugin skill content.
+
+    Informs the agent that this skill is part of a plugin bundle and
+    which sibling skills exist, so bare-name references in the body can
+    be contextually interpreted as qualified references.
     """
-    View the content of a skill or a specific file within a skill directory.
+    if not siblings:
+        return f"[Bundle context: This skill is part of the '{namespace}' plugin.]"
+    sibling_list = ", ".join(siblings)
+    return (
+        f"[Bundle context: This skill is part of the '{namespace}' plugin.\n"
+        f"Sibling skills: {sibling_list}.\n"
+        f"When invoking a sibling skill, use the qualified form "
+        f"(e.g. {namespace}:{siblings[0]}).]"
+    )
+
+
+def _serve_plugin_skill(
+    skill_md: Path,
+    namespace: str,
+    bare: str,
+    file_path: Optional[str],
+) -> str:
+    """Read a plugin skill, apply platform/disabled/injection checks, return JSON.
+
+    Banner injection is handled at the end of this function.
+    """
+    from hermes_cli.plugins import _get_disabled_plugins
+
+    # Check: plugin disabled (cheapest gate, no I/O required)
+    if namespace in _get_disabled_plugins():
+        return json.dumps(
+            {
+                "success": False,
+                "error": (
+                    f"Plugin '{namespace}' is disabled in config.yaml. "
+                    f"Re-enable with: hermes plugins enable {namespace}"
+                ),
+            },
+            ensure_ascii=False,
+        )
+
+    # Read file content
+    try:
+        content = skill_md.read_text(encoding="utf-8")
+    except Exception as e:
+        return json.dumps(
+            {
+                "success": False,
+                "error": f"Failed to read skill '{namespace}:{bare}': {e}",
+            },
+            ensure_ascii=False,
+        )
+
+    # Parse frontmatter
+    parsed_frontmatter: Dict[str, Any] = {}
+    try:
+        parsed_frontmatter, _ = _parse_frontmatter(content)
+    except Exception:
+        parsed_frontmatter = {}
+
+    # Platform check
+    if not skill_matches_platform(parsed_frontmatter):
+        return json.dumps(
+            {
+                "success": False,
+                "error": (
+                    f"Skill '{namespace}:{bare}' is not supported on this platform."
+                ),
+                "readiness_status": SkillReadinessStatus.UNSUPPORTED.value,
+            },
+            ensure_ascii=False,
+        )
+
+    # Injection pattern scan — log a warning but still serve the skill
+    # (matches existing local-skill behavior). Pattern list lives at
+    # module level as _INJECTION_PATTERNS.
+    content_lower = content.lower()
+    if any(p in content_lower for p in _INJECTION_PATTERNS):
+        logger.warning(
+            "Plugin skill '%s:%s' contains patterns that may indicate prompt injection",
+            namespace, bare,
+        )
+
+    description = str(parsed_frontmatter.get("description", ""))
+    if len(description) > MAX_DESCRIPTION_LENGTH:
+        description = description[: MAX_DESCRIPTION_LENGTH - 3] + "..."
+
+    # Build the bundle context banner — degrade gracefully on failure
+    from hermes_cli.plugins import get_plugin_manager
+    try:
+        all_skills = get_plugin_manager().list_plugin_skills(namespace)
+        # Exclude the currently-served skill — "siblings" means OTHER skills
+        # in the same bundle, not including the one being requested.
+        siblings = [s for s in all_skills if s != bare]
+        banner = _build_bundle_context_banner(namespace, siblings)
+    except Exception as exc:
+        logger.warning("Failed to build bundle context banner: %s", exc)
+        banner = ""
+
+    final_content = f"{banner}\n\n{content}" if banner else content
+
+    # Note: the `name` field echoes the caller-supplied qualified name
+    # (plugin_name:directory_name), NOT the frontmatter `name`. Plugin
+    # skills are keyed in the registry by the directory name at registration
+    # time (see PluginContext.register_skill), so round-tripping via
+    # skill_view(result["name"]) must produce the same qualified name.
+    # This differs from the local-skill path which derives skill_name from
+    # frontmatter, but the registry-key invariant requires this form for
+    # plugin skills.
+    return json.dumps(
+        {
+            "success": True,
+            "name": f"{namespace}:{bare}",
+            "content": final_content,
+            "description": description,
+            "linked_files": None,
+            "readiness_status": SkillReadinessStatus.AVAILABLE.value,
+        },
+        ensure_ascii=False,
+    )
+
+
+def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
+    """View the content of a skill or a specific file within a skill directory.
 
     Args:
-        name: Name or path of the skill (e.g., "axolotl" or "03-fine-tuning/axolotl")
+        name: Name or path of the skill (e.g., "axolotl" or "03-fine-tuning/axolotl").
+            Qualified names like "plugin:skill" resolve to plugin-provided skills.
         file_path: Optional path to a specific file within the skill (e.g., "references/api.md")
         task_id: Optional task identifier used to probe the active backend
 
@@ -706,6 +846,81 @@ def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
         JSON string with skill content or error message
     """
     try:
+        # Qualified name dispatch — route plugin-provided skills via the
+        # PluginManager registry. Bare names fall through to the existing
+        # flat-tree scan below, so this branch is purely additive.
+        if ":" in name:
+            from agent.skill_utils import (
+                is_valid_namespace,
+                parse_qualified_name,
+            )
+
+            namespace, bare = parse_qualified_name(name)
+            if not is_valid_namespace(namespace):
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": (
+                            f"Invalid namespace '{namespace}' in '{name}'. "
+                            f"Namespaces must match [a-zA-Z0-9_-]+."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+            from hermes_cli.plugins import (
+                discover_plugins,
+                get_plugin_manager,
+            )
+
+            discover_plugins()  # idempotent lazy discovery
+            pm = get_plugin_manager()
+            plugin_skill_md = pm.find_plugin_skill(name)
+
+            if plugin_skill_md is not None:
+                if not plugin_skill_md.exists():
+                    # Self-heal: the registry entry is stale (file was
+                    # deleted out of band). Clean it up and surface a
+                    # clear error so the caller knows what happened.
+                    pm._remove_plugin_skill(name)
+                    return json.dumps(
+                        {
+                            "success": False,
+                            "error": (
+                                f"Skill '{name}' file no longer exists at "
+                                f"{plugin_skill_md}. The registry entry has "
+                                f"been cleaned up — try again after the plugin "
+                                f"is reloaded."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                return _serve_plugin_skill(
+                    plugin_skill_md, namespace, bare, file_path
+                )
+
+            # Registry miss — check whether the plugin itself exists
+            # but the requested skill is missing. If so, return a precise
+            # error listing the plugin's available skills as suggestions.
+            available = pm.list_plugin_skills(namespace)
+            if available:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": (
+                            f"Skill '{bare}' not found in plugin '{namespace}'."
+                        ),
+                        "available_skills": [f"{namespace}:{s}" for s in available],
+                        "hint": (
+                            f"The '{namespace}' plugin provides "
+                            f"{len(available)} skill(s)."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+            # The plugin itself doesn't exist — fall through to the
+            # flat-tree scan, which will return a "not found" error
+            # along with available local skill suggestions.
+
         from agent.skill_utils import get_external_skills_dirs
 
         # Build list of all skill directories to search
@@ -800,17 +1015,7 @@ def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
                 continue
 
         # Security: detect common prompt injection patterns
-        _INJECTION_PATTERNS = [
-            "ignore previous instructions",
-            "ignore all previous",
-            "you are now",
-            "disregard your",
-            "forget your instructions",
-            "new instructions:",
-            "system prompt:",
-            "<system>",
-            "]]>",
-        ]
+        # (pattern list lives at module level as _INJECTION_PATTERNS)
         _content_lower = content.lower()
         _injection_detected = any(p in _content_lower for p in _INJECTION_PATTERNS)
 

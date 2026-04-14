@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Union
 
+from agent.skill_utils import NAMESPACE_PATTERN
 from hermes_constants import get_hermes_home
 from utils import env_var_enabled
 
@@ -262,6 +263,56 @@ class PluginContext:
         self._manager._hooks.setdefault(hook_name, []).append(callback)
         logger.debug("Plugin %s registered hook: %s", self.manifest.name, hook_name)
 
+    # -- skill registration -------------------------------------------------
+
+    def register_skill(
+        self,
+        name: str,
+        path: Path,
+        description: str = "",
+    ) -> None:
+        """Register a skill provided by this plugin.
+
+        The skill is made resolvable as '<plugin_name>:<name>' via
+        skill_view(). It does NOT enter the flat ~/.hermes/skills/ tree
+        and is NOT listed in the system prompt's <available_skills> index
+        — plugin skills are opt-in explicit loads only.
+
+        Args:
+            name: bare skill name (the namespace prefix is automatically
+                derived from self.manifest.name)
+            path: absolute Path to the SKILL.md file (typically under
+                plugin_dir/skills/<name>/)
+            description: optional description for plugin listing / diagnostics
+
+        Raises:
+            ValueError: if name contains ':' or other invalid characters
+            FileNotFoundError: if path does not exist
+        """
+        if ":" in name:
+            raise ValueError(
+                f"Skill name '{name}' contains ':' which is reserved for "
+                f"namespace separation. Use a bare name (the namespace is "
+                f"automatically set to the plugin name '{self.manifest.name}')."
+            )
+        if not name or not NAMESPACE_PATTERN.match(name):
+            raise ValueError(
+                f"Invalid skill name '{name}'. Must match [a-zA-Z0-9_-]+."
+            )
+        if not path.exists():
+            raise FileNotFoundError(f"SKILL.md not found at {path}")
+
+        self._manager._register_plugin_skill(
+            plugin_name=self.manifest.name,
+            skill_name=name,
+            path=path,
+            description=description,
+        )
+        logger.debug(
+            "Plugin %s registered skill: %s:%s",
+            self.manifest.name, self.manifest.name, name,
+        )
+
 
 # ---------------------------------------------------------------------------
 # PluginManager
@@ -278,6 +329,9 @@ class PluginManager:
         self._context_engine = None  # Set by a plugin via register_context_engine()
         self._discovered: bool = False
         self._cli_ref = None  # Set by CLI after plugin discovery
+        # Plugin skill registry: keyed by qualified name "plugin:skill",
+        # values are dicts with skill metadata.
+        self._plugin_skills: Dict[str, Dict[str, Any]] = {}
 
     # -----------------------------------------------------------------------
     # Public
@@ -553,6 +607,105 @@ class PluginManager:
                 }
             )
         return result
+
+    # -----------------------------------------------------------------------
+    # Plugin skill registry
+    # -----------------------------------------------------------------------
+
+    def _register_plugin_skill(
+        self,
+        plugin_name: str,
+        skill_name: str,
+        path: Path,
+        description: str,
+    ) -> None:
+        """Called from PluginContext.register_skill().
+
+        Stores the skill entry keyed by qualified name 'plugin:skill'.
+        """
+        qualified = f"{plugin_name}:{skill_name}"
+        self._plugin_skills[qualified] = {
+            "path": path,
+            "plugin": plugin_name,
+            "bare_name": skill_name,
+            "description": description,
+        }
+
+    def find_plugin_skill(self, qualified_name: str) -> Optional[Path]:
+        """Return the Path to a plugin skill's SKILL.md, or None if not found."""
+        entry = self._plugin_skills.get(qualified_name)
+        return entry["path"] if entry else None
+
+    def list_plugin_skills(self, plugin_name: str) -> List[str]:
+        """Return the bare names of all skills registered by a plugin, sorted."""
+        prefix = f"{plugin_name}:"
+        return sorted(
+            entry["bare_name"]
+            for qn, entry in self._plugin_skills.items()
+            if qn.startswith(prefix)
+        )
+
+    def _remove_plugin_skill(self, qualified_name: str) -> None:
+        """Remove a plugin skill registry entry by qualified name.
+
+        Silently ignores missing keys — safe to call even when the entry
+        may not exist. Callers are responsible for deciding when removal
+        is warranted (e.g. stale-file detection in skill_view's qualified
+        name path).
+        """
+        self._plugin_skills.pop(qualified_name, None)
+
+
+# ---------------------------------------------------------------------------
+# Plugin skill auto-registration helper
+# ---------------------------------------------------------------------------
+
+
+def _auto_register_skills_from_dir_v1(
+    ctx: "PluginContext",
+    skills_dir: Path,
+) -> int:
+    """Scan skills_dir for SKILL.md files and register each via ctx.register_skill().
+
+    **INTERNAL HELPER — STABILITY CONTRACT**
+
+    This is an internal helper used by auto-generated plugin shims (created
+    by `hermes plugins install` for skill-only bundles). Its signature and
+    behavior are frozen as part of the shim v1 contract — future refactors
+    must introduce _v2 rather than modifying this function, so that existing
+    autogen shims continue to work.
+
+    Plugin authors writing their own __init__.py should call ctx.register_skill()
+    directly rather than using this helper.
+
+    Per-skill errors are logged and skipped — one malformed skill does not
+    block registration of other skills in the same bundle.
+
+    Returns the number of skills successfully registered.
+    """
+    if not skills_dir.is_dir():
+        return 0
+
+    count = 0
+    errors = []
+    for child in sorted(skills_dir.iterdir()):
+        if not child.is_dir():
+            continue
+        skill_md = child / "SKILL.md"
+        if not skill_md.exists():
+            continue
+        try:
+            ctx.register_skill(name=child.name, path=skill_md)
+            count += 1
+        except Exception as exc:
+            errors.append(f"{child.name}: {exc}")
+
+    if errors:
+        logger.warning(
+            "Plugin %s: %d skill(s) failed to register: %s",
+            ctx.manifest.name, len(errors), "; ".join(errors),
+        )
+    return count
 
 
 # ---------------------------------------------------------------------------

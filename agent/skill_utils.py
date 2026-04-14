@@ -10,7 +10,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from hermes_constants import get_config_path, get_skills_dir
 
@@ -441,3 +441,45 @@ def iter_skill_index_files(skills_dir: Path, filename: str):
             matches.append(Path(root) / filename)
     for path in sorted(matches, key=lambda p: str(p.relative_to(skills_dir))):
         yield path
+
+
+# ── Namespace parsing helpers ──────────────────────────────────────────────
+
+NAMESPACE_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+def parse_qualified_name(name: str) -> Tuple[Optional[str], str]:
+    """Split 'namespace:skill-name' into (namespace, bare_name).
+
+    Splits on the first ':' only — names with multiple colons keep the
+    remainder in bare_name. Validation is done separately via
+    is_valid_namespace().
+
+    Returns (None, name) when there is no ':'.
+    """
+    if ":" not in name:
+        return None, name
+    namespace, bare = name.split(":", 1)
+    return namespace, bare
+
+
+def build_qualified_name(namespace: Optional[str], bare: str) -> str:
+    """Inverse of parse_qualified_name — compose 'namespace:bare'.
+
+    Returns the bare name unchanged when namespace is None or empty.
+    """
+    if not namespace:
+        return bare
+    return f"{namespace}:{bare}"
+
+
+def is_valid_namespace(candidate: Optional[str]) -> bool:
+    """Check whether a namespace is valid.
+
+    Valid namespaces match [a-zA-Z0-9_-]+. This is strict by design —
+    any character outside this set would conflict with the ':' separator
+    or create ambiguity in qualified name parsing.
+    """
+    if not candidate:
+        return False
+    return bool(NAMESPACE_PATTERN.match(candidate))
