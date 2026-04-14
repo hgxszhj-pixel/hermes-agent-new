@@ -2137,25 +2137,38 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> Dict[str, A
             s_provider = comp.pop("summary_provider", None)
             s_base_url = comp.pop("summary_base_url", None)
             migrated_keys = []
+            aux = config.get("auxiliary", {})
+            if not isinstance(aux, dict):
+                aux = {}
+            aux_comp = aux.get("compression", {})
+            if not isinstance(aux_comp, dict):
+                aux_comp = {}
+            summary_provider = str(s_provider).strip() if s_provider is not None else ""
+            summary_base_url = str(s_base_url).strip() if s_base_url is not None else ""
+
             # Migrate non-empty, non-default values to auxiliary.compression
             if s_model and str(s_model).strip():
+                summary_model = str(s_model).strip()
+                # Keep migrating the model override, including provider="auto".
+                # The auxiliary runtime already drops incompatible OpenRouter-
+                # style model slugs after it resolves the actual provider.
                 aux = config.setdefault("auxiliary", {})
                 aux_comp = aux.setdefault("compression", {})
                 if not aux_comp.get("model"):
-                    aux_comp["model"] = str(s_model).strip()
-                    migrated_keys.append(f"model={s_model}")
-            if s_provider and str(s_provider).strip() not in ("", "auto"):
+                    aux_comp["model"] = summary_model
+                    migrated_keys.append(f"model={summary_model}")
+            if summary_provider not in ("", "auto"):
                 aux = config.setdefault("auxiliary", {})
                 aux_comp = aux.setdefault("compression", {})
                 if not aux_comp.get("provider") or aux_comp.get("provider") == "auto":
-                    aux_comp["provider"] = str(s_provider).strip()
-                    migrated_keys.append(f"provider={s_provider}")
-            if s_base_url and str(s_base_url).strip():
+                    aux_comp["provider"] = summary_provider
+                    migrated_keys.append(f"provider={summary_provider}")
+            if summary_base_url:
                 aux = config.setdefault("auxiliary", {})
                 aux_comp = aux.setdefault("compression", {})
                 if not aux_comp.get("base_url"):
-                    aux_comp["base_url"] = str(s_base_url).strip()
-                    migrated_keys.append(f"base_url={s_base_url}")
+                    aux_comp["base_url"] = summary_base_url
+                    migrated_keys.append(f"base_url={summary_base_url}")
             if migrated_keys or s_model is not None or s_provider is not None or s_base_url is not None:
                 config["compression"] = comp
                 save_config(config)
